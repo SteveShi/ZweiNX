@@ -1,5 +1,6 @@
 build/
 build-nx/
+dist/
 extracted/
 game_data/
 *.nro

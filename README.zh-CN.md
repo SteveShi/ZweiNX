@@ -23,6 +23,7 @@
 - `tools/`：`ZWEI2PDX9.exe` 元数据提取器、73 段 DX9 汇编→GLSL 4.50 转译器、x86-32→C++20 静态重编译器（`x86_lifter.py`）。
 - `nx/`：全内存 `.nsp` 打包用 NPDM 元数据清单（`ZweiNX.json`）。
 - `scripts/build-switch.sh`：Apple `container`（`docker.io/devkitpro/devkita64:latest`）一键 Switch 编译与 `.dksh` 着色器编译脚本。
+- `scripts/package-nsp.sh`：个人自用 `.nsp` 打包脚本，调用 `hacBrewPack` 只读挂载本机游戏目录与外部 `prod.keys`。
 
 ## 编译与验收
 
@@ -45,6 +46,14 @@ cmake --build build
 ```
 
 构建产物位于 `build-nx/`：`ZweiNX.nro`、`exefs/main`（NSO）、`exefs/main.npdm`、`control.nacp` 与 `uam` 编译生成的 Maxwell `.dksh` 着色器。
+
+### 个人自用 `.nsp` 打包
+
+```bash
+./scripts/package-nsp.sh "/path/to/Zwei - The Ilvard Insurrection" "/path/to/prod.keys"
+```
+
+打包输出 `dist/ZweiNX_01005a5745492000.nsp`，整合 `exefs`、`control`（自定义图标与 `control.nacp`）、`romfs`（本机游戏资产与 `.dksh` 着色器），附带 `hactool` 完整性校验。
 
 ## 作者
 

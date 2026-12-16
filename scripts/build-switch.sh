@@ -19,7 +19,7 @@ container run --rm \
     cmake --build /work/build-nx -j 4
 
     mkdir -p /work/build-nx/exefs /work/build-nx/shaders
-    nacptool --create "Zwei: The Ilvard Insurrection" "Nihon Falcom / ZweiNX" "0.1.0" /work/build-nx/control.nacp
+    nacptool --create "Zwei: The Ilvard Insurrection" "Nihon Falcom / ZweiNX" "0.1.0" /work/build-nx/control.nacp --titleid=01005a5745492000
     elf2nro /work/build-nx/ZweiNX.elf /work/build-nx/ZweiNX.nro \
       --icon=/work/assets/icon.jpg \
       --nacp=/work/build-nx/control.nacp

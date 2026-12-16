@@ -23,6 +23,7 @@ Static recompilation and native Nintendo Switch (Gen 1) port project for **Zwei:
 - `tools/`: PE metadata extractor, 73-shader DX9 ASM to GLSL 4.50 translator, and x86-32 to C++20 static lifter (`x86_lifter.py`).
 - `nx/`: NPDM title metadata (`ZweiNX.json`) for full-RAM `.nsp` packaging.
 - `scripts/build-switch.sh`: Apple `container` (`docker.io/devkitpro/devkita64:latest`) build and shader compilation pipeline.
+- `scripts/package-nsp.sh`: Personal-use `.nsp` packager via `hacBrewPack` (mounts local game assets and external `prod.keys` read-only).
 
 ## Build & Verify
 
@@ -45,6 +46,14 @@ cmake --build build
 ```
 
 Produces `build-nx/ZweiNX.nro`, `build-nx/exefs/main` (NSO), `build-nx/exefs/main.npdm`, `build-nx/control.nacp`, and compiled Maxwell `.dksh` shaders (when GLSL outputs exist under `extracted/shaders/glsl/`).
+
+### Personal `.nsp` Packaging
+
+```bash
+./scripts/package-nsp.sh "/path/to/Zwei - The Ilvard Insurrection" "/path/to/prod.keys"
+```
+
+Produces `dist/ZweiNX_01005a5745492000.nsp` with embedded `exefs`, `control` (`icon.jpg` + `control.nacp`), `romfs` (owned game assets + compiled `.dksh` shaders), and `hactool` integrity verification.
 
 ## Author
 
