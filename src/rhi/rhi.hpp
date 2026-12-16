@@ -1,0 +1,84 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace zweinx::rhi {
+
+using BufferHandle = uint32_t;
+using TextureHandle = uint32_t;
+using ShaderHandle = uint32_t;
+using RenderTargetHandle = uint32_t;
+
+enum class TextureFormat : uint8_t {
+    RGBA8 = 0,
+    BGRA8 = 1,
+    RGB565 = 2,
+    DXT1 = 3,
+    DXT3 = 4,
+    DXT5 = 5,
+    D24S8 = 6,
+};
+
+enum class PrimitiveTopology : uint8_t {
+    TriangleList = 0,
+    TriangleStrip = 1,
+    TriangleFan = 2,
+    LineList = 3,
+};
+
+struct BlendState {
+    bool enabled = false;
+    uint8_t src_factor = 1;
+    uint8_t dst_factor = 0;
+    uint8_t op = 1;
+};
+
+struct DepthState {
+    bool test_enabled = true;
+    bool write_enabled = true;
+    uint8_t compare_func = 4;
+};
+
+struct Viewport {
+    float x = 0.0f;
+    float y = 0.0f;
+    float width = 1280.0f;
+    float height = 720.0f;
+    float min_depth = 0.0f;
+    float max_depth = 1.0f;
+};
+
+class Backend {
+public:
+    virtual ~Backend() = default;
+
+    virtual bool init(uint32_t width, uint32_t height) = 0;
+    virtual void shutdown() = 0;
+    virtual void begin_frame() = 0;
+    virtual void end_frame_and_present() = 0;
+
+    virtual void set_viewport(const Viewport& vp) = 0;
+    virtual void clear(uint32_t flags, uint32_t argb, float depth, uint8_t stencil) = 0;
+
+    virtual BufferHandle create_buffer(size_t size, bool dynamic, bool is_index) = 0;
+    virtual void update_buffer(BufferHandle h, size_t offset, const void* data, size_t size) = 0;
+    virtual void destroy_buffer(BufferHandle h) = 0;
+
+    virtual TextureHandle create_texture(uint32_t width, uint32_t height, TextureFormat fmt, bool render_target) = 0;
+    virtual void update_texture(TextureHandle h, const void* data, size_t size) = 0;
+    virtual void destroy_texture(TextureHandle h) = 0;
+    virtual void set_render_target(TextureHandle color, TextureHandle depth) = 0;
+
+    virtual ShaderHandle load_shader_pair(uint32_t vs_id, uint32_t ps_id) = 0;
+    virtual void bind_shaders(ShaderHandle pair) = 0;
+    virtual void set_vs_constants(uint32_t start_reg, const float* vec4_data, uint32_t vec4_count) = 0;
+    virtual void set_ps_constants(uint32_t start_reg, const float* vec4_data, uint32_t vec4_count) = 0;
+
+    virtual void set_blend_state(const BlendState& state) = 0;
+    virtual void set_depth_state(const DepthState& state) = 0;
+    virtual void bind_texture(uint32_t stage, TextureHandle tex) = 0;
+    virtual void draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count) = 0;
+};
+
+} // namespace zweinx::rhi
