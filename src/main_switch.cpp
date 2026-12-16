@@ -13,9 +13,21 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <sys/stat.h>
 #include <switch.h>
 
 namespace {
+
+void log_sd(const char* msg) {
+    ::mkdir("sdmc:/switch", 0755);
+    ::mkdir("sdmc:/switch/ZweiNX", 0755);
+    std::FILE* fp = std::fopen("sdmc:/switch/ZweiNX/boot.log", "a");
+    if (fp) {
+        std::fputs(msg, fp);
+        std::fputc('\n', fp);
+        std::fclose(fp);
+    }
+}
 
 struct StickOutput {
     float x = 0.0f;
@@ -151,8 +163,29 @@ int main(int, char**) {
     zweinx::runtime::mem_w32(mem, ctx.fs_base + 0x24u, 1u);
 
     zweinx::runtime::push32(&ctx, mem, 0xdeadbeefu);
+    log_sd("Enter ZWEI2PDX9 entry point");
     win32.dispatch_indirect(ctx, arena.entry_point_va());
+    const bool shaders_ok = deko.default_shaders_loaded();
+    const uint32_t tex_used_mb = deko.tex_pool_used_bytes() / (1024u * 1024u);
     deko.shutdown();
+
+    char summary[512];
+    std::snprintf(summary, sizeof(summary),
+                  "ZWEI2PDX9 exited.\n"
+                  "Halted=%d exit=0x%X | VFS=%zu | ShadersOK=%d | TexPool=%u MiB\n"
+                  "IAT=%llu | Presents=%u | Draws=%u | Textures=%u\n"
+                  "UnhandledIAT=%zu | MissedIndirect=%zu | UnhandledD3D9=%zu",
+                  ctx.halted ? 1 : 0, ctx.exit_code, vfs.indexed_file_count(),
+                  shaders_ok ? 1 : 0, tex_used_mb,
+                  static_cast<unsigned long long>(win32.import_call_count()),
+                  d3d9.present_count(), d3d9.draw_call_count(), d3d9.created_textures(),
+                  win32.unhandled_imports().size(),
+                  win32.missed_indirect_targets().size(),
+                  d3d9.unhandled_device_slots().size());
+    log_sd(summary);
+    if (appletMainLoop() && (d3d9.present_count() == 0 || ctx.exit_code != 0)) {
+        show_error_console(summary);
+    }
 #else
     show_error_console("Built without extracted/recomp chunks. Run tools/x86_lifter.py first.");
 #endif

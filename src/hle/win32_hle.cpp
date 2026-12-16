@@ -7,11 +7,41 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
-#include <filesystem>
+#include <sys/stat.h>
 #include <thread>
 
 namespace zweinx::hle {
 namespace {
+
+void ensure_posix_dir(const std::string& path) {
+    if (path.empty()) return;
+    std::string cur;
+    size_t start = 0;
+    const size_t colon = path.find(":/");
+    if (colon != std::string::npos) {
+        cur = path.substr(0, colon + 2);
+        start = colon + 2;
+    } else if (path[0] == '/') {
+        cur = "/";
+        start = 1;
+    }
+    while (start < path.size()) {
+        const size_t slash = path.find('/', start);
+        const std::string part = (slash == std::string::npos) ? path.substr(start) : path.substr(start, slash - start);
+        if (!part.empty()) {
+            if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+            cur += part;
+            ::mkdir(cur.c_str(), 0755);
+        }
+        if (slash == std::string::npos) break;
+        start = slash + 1;
+    }
+}
+
+std::string basename_only(const std::string& norm_path) {
+    const size_t pos = norm_path.find_last_of('/');
+    return (pos == std::string::npos) ? norm_path : norm_path.substr(pos + 1);
+}
 
 constexpr uint32_t kPacksModuleHandle = 0x10000000u;
 constexpr uint32_t kKernel32ModuleHandle = 0x7C800000u;
@@ -620,8 +650,7 @@ void Win32Hle::bind_imports_from_arena() {
             });
         } else if (fname == "CreateDirectoryA") {
             bind([this](runtime::GuestCtx& ctx) {
-                std::error_code ec;
-                std::filesystem::create_directories(save_dir_, ec);
+                ensure_posix_dir(save_dir_);
                 ret_stdcall(ctx, 2, 1);
             });
         } else if (fname == "CreateFileA") {
@@ -631,10 +660,12 @@ void Win32Hle::bind_imports_from_arena() {
                 const bool want_write = (access & 0x40000000u) != 0;
                 std::FILE* fp = nullptr;
                 if (want_write) {
-                    std::error_code ec;
-                    std::filesystem::create_directories(save_dir_, ec);
-                    const std::string fname_only = std::filesystem::path(runtime::Vfs::normalize_key(guest_path)).filename().string();
-                    fp = std::fopen((std::filesystem::path(save_dir_) / fname_only).c_str(), "wb+");
+                    ensure_posix_dir(save_dir_);
+                    const std::string fname_only = basename_only(runtime::Vfs::normalize_key(guest_path));
+                    const std::string full = (!save_dir_.empty() && save_dir_.back() == '/')
+                                                 ? (save_dir_ + fname_only)
+                                                 : (save_dir_ + "/" + fname_only);
+                    fp = std::fopen(full.c_str(), "wb+");
                 } else if (const auto resolved = vfs_.resolve(guest_path)) {
                     fp = std::fopen(resolved->c_str(), "rb");
                 }

@@ -9,15 +9,25 @@
 namespace zweinx::rhi {
 namespace {
 
-constexpr uint32_t kCmdBufSize = 2u * 1024u * 1024u;
+constexpr uint32_t kCmdBufSize = 4u * 1024u * 1024u;
 constexpr uint32_t kUploadCmdSize = 64u * 1024u;
 constexpr uint32_t kDataPoolSize = 32u * 1024u * 1024u;
-constexpr uint32_t kTexPoolSize = 128u * 1024u * 1024u;
+constexpr uint32_t kDynamicRingSize = 16u * 1024u * 1024u;
+constexpr uint32_t kTexPoolSize = 256u * 1024u * 1024u;
 constexpr uint32_t kStagingPoolSize = 16u * 1024u * 1024u;
 constexpr uint32_t kCodePoolSize = 2u * 1024u * 1024u;
 constexpr uint32_t kVsUboSize = 192u * 16u;
 constexpr uint32_t kPsUboSize = 16u * 16u;
 constexpr uint32_t kUboPoolSize = DK_MEMBLOCK_ALIGNMENT;
+
+struct DkshHeader {
+    uint32_t magic;
+    uint32_t header_sz;
+    uint32_t control_sz;
+    uint32_t code_sz;
+    uint32_t programs_off;
+    uint32_t num_programs;
+};
 
 uint32_t align_up(uint32_t v, uint32_t a) {
     return (v + a - 1u) & ~(a - 1u);
@@ -49,26 +59,32 @@ Deko3dBackend::~Deko3dBackend() {
 bool Deko3dBackend::load_dksh_file(const std::string& path, dk::Shader& out_shader) {
     std::FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) return false;
-    std::fseek(fp, 0, SEEK_END);
-    const long fsize = std::ftell(fp);
+    DkshHeader hdr{};
+    if (std::fread(&hdr, sizeof(hdr), 1, fp) != 1 || hdr.control_sz == 0 || hdr.code_sz == 0) {
+        std::fclose(fp);
+        return false;
+    }
+    std::vector<uint8_t> ctrl(hdr.control_sz);
     std::fseek(fp, 0, SEEK_SET);
-    if (fsize <= 0) {
+    if (std::fread(ctrl.data(), 1, hdr.control_sz, fp) != hdr.control_sz) {
         std::fclose(fp);
         return false;
     }
     const uint32_t aligned_off = align_up(code_cursor_, DK_SHADER_CODE_ALIGNMENT);
-    const uint32_t sz = static_cast<uint32_t>(fsize);
-    if (aligned_off + sz + DK_SHADER_CODE_UNUSABLE_SIZE > kCodePoolSize) {
+    if (aligned_off + hdr.code_sz + DK_SHADER_CODE_UNUSABLE_SIZE > kCodePoolSize) {
         std::fclose(fp);
         return false;
     }
     auto* dst = static_cast<uint8_t*>(code_memblock_.getCpuAddr()) + aligned_off;
-    const size_t nread = std::fread(dst, 1, sz, fp);
+    const size_t nread = std::fread(dst, 1, hdr.code_sz, fp);
     std::fclose(fp);
-    if (nread != sz) return false;
+    if (nread != hdr.code_sz) return false;
 
-    dk::ShaderMaker{code_memblock_, aligned_off}.initialize(out_shader);
-    code_cursor_ = aligned_off + sz;
+    dk::ShaderMaker{code_memblock_, aligned_off}
+        .setControl(ctrl.data())
+        .setProgramId(0)
+        .initialize(out_shader);
+    code_cursor_ = aligned_off + hdr.code_sz;
     return true;
 }
 
@@ -81,7 +97,7 @@ void Deko3dBackend::upload_rgba_to_image(const dk::Image& img, uint32_t w, uint3
     queue_.waitIdle();
     upload_cmdbuf_.clear();
     dk::ImageView view{img};
-    const DkCopyBuf src{staging_memblock_.getGpuAddr(), w * 4u, h};
+    const DkCopyBuf src{staging_memblock_.getGpuAddr(), 0, 0};
     const DkImageRect rect{0, 0, 0, w, h, 1};
     upload_cmdbuf_.copyBufferToImage(src, view, rect);
     upload_cmdbuf_.barrier(DkBarrier_Primitives, DkInvalidateFlags_Image);
@@ -187,6 +203,9 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
     data_memblock_ = dk::MemBlockMaker{device_, kDataPoolSize}
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
         .create();
+    dynamic_ring_memblock_ = dk::MemBlockMaker{device_, kDynamicRingSize}
+        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
+        .create();
 
     // Default linear + clamp sampler at slot 0.
     auto* samp_descs = reinterpret_cast<dk::SamplerDescriptor*>(
@@ -229,6 +248,7 @@ void Deko3dBackend::shutdown() {
     swapchain_.destroy();
     upload_cmdbuf_.destroy();
     cmdbuf_.destroy();
+    dynamic_ring_memblock_.destroy();
     data_memblock_.destroy();
     upload_cmd_memblock_.destroy();
     cmdbuf_memblock_.destroy();
@@ -251,11 +271,24 @@ void Deko3dBackend::begin_frame() {
     if (!in_frame_) {
         current_slot_ = queue_.acquireImage(swapchain_);
         cmdbuf_.clear();
+        dynamic_ring_cursor_ = 0;
         in_frame_ = true;
         cmdbuf_.bindImageDescriptorSet(desc_memblock_.getGpuAddr(), kMaxTextures);
         cmdbuf_.bindSamplerDescriptorSet(desc_memblock_.getGpuAddr() + sampler_set_offset_, kMaxSamplers);
         cmdbuf_.bindUniformBuffer(DkStage_Vertex, 0, ubo_memblock_.getGpuAddr(), kVsUboSize);
         cmdbuf_.bindUniformBuffer(DkStage_Fragment, 0, ubo_memblock_.getGpuAddr() + kVsUboSize, kPsUboSize);
+        dk::RasterizerState rs;
+        rs.setCullMode(DkFace_None);
+        cmdbuf_.bindRasterizerState(rs);
+        dk::ColorWriteState cws;
+        cmdbuf_.bindColorWriteState(cws);
+        dk::ColorState cs;
+        cmdbuf_.bindColorState(cs);
+        dk::DepthStencilState ds;
+        ds.setDepthTestEnable(false);
+        ds.setDepthWriteEnable(false);
+        ds.setDepthCompareOp(DkCompareOp_Lequal);
+        cmdbuf_.bindDepthStencilState(ds);
         if (default_shaders_loaded_) {
             cmdbuf_.bindShaders(DkStageFlag_GraphicsMask, {&default_vs_, &default_fs_});
         }
@@ -274,6 +307,8 @@ void Deko3dBackend::end_frame_and_present() {
     cmdbuf_.barrier(DkBarrier_Fragments, 0);
     queue_.submitCommands(cmdbuf_.finishList());
     queue_.presentImage(swapchain_, current_slot_);
+    // Wait for GPU completion so dynamic_ring_memblock_ resets safely next frame.
+    queue_.waitIdle();
     current_slot_ = -1;
     in_frame_ = false;
 }
@@ -298,18 +333,34 @@ void Deko3dBackend::clear(uint32_t flags, uint32_t argb, float depth, uint8_t st
     }
 }
 
-BufferHandle Deko3dBackend::create_buffer(size_t size, bool /*dynamic*/, bool is_index) {
+BufferHandle Deko3dBackend::create_buffer(size_t size, bool dynamic, bool is_index) {
+    if (dynamic) {
+        const uint32_t h = next_handle_++;
+        buffers_[h] = DkBuf{0, size, true, is_index, 0, 0};
+        return h;
+    }
     const uint32_t off = align_up(data_cursor_, 256u);
     if (off + size > kDataPoolSize) return 0;
     data_cursor_ = off + static_cast<uint32_t>(size);
     const uint32_t h = next_handle_++;
-    buffers_[h] = DkBuf{off, size, is_index};
+    buffers_[h] = DkBuf{off, size, false, is_index, off, size};
     return h;
 }
 
 void Deko3dBackend::update_buffer(BufferHandle h, size_t offset, const void* data, size_t size) {
     auto it = buffers_.find(h);
-    if (it == buffers_.end() || !data || offset + size > it->second.size) return;
+    if (it == buffers_.end() || !data || size == 0) return;
+    if (it->second.dynamic) {
+        const uint32_t ring_off = align_up(dynamic_ring_cursor_, 256u);
+        if (ring_off + size > kDynamicRingSize) return;
+        auto* dst = static_cast<uint8_t*>(dynamic_ring_memblock_.getCpuAddr()) + ring_off;
+        std::memcpy(dst, data, size);
+        it->second.active_offset = ring_off;
+        it->second.active_size = size;
+        dynamic_ring_cursor_ = ring_off + static_cast<uint32_t>(size);
+        return;
+    }
+    if (offset + size > it->second.size) return;
     auto* dst = static_cast<uint8_t*>(data_memblock_.getCpuAddr()) + it->second.offset + offset;
     std::memcpy(dst, data, size);
 }
@@ -428,10 +479,16 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology /*topo*/, BufferHandle vb, ui
     if (tit != textures_.end()) slot = tit->second.desc_slot;
     cmdbuf_.bindTextures(DkStage_Fragment, 0, {dkMakeTextureHandle(slot, 0)});
 
-    const DkGpuAddr base = data_memblock_.getGpuAddr();
-    cmdbuf_.bindVtxBuffer(0, base + vbit->second.offset, static_cast<uint32_t>(vbit->second.size));
+    const DkGpuAddr vb_base = vbit->second.dynamic ? dynamic_ring_memblock_.getGpuAddr() : data_memblock_.getGpuAddr();
+    const DkGpuAddr ib_base = ibit->second.dynamic ? dynamic_ring_memblock_.getGpuAddr() : data_memblock_.getGpuAddr();
+    const uint32_t vb_off = vbit->second.dynamic ? vbit->second.active_offset : vbit->second.offset;
+    const uint32_t vb_sz = static_cast<uint32_t>(vbit->second.dynamic ? vbit->second.active_size : vbit->second.size);
+    const uint32_t ib_off = ibit->second.dynamic ? ibit->second.active_offset : ibit->second.offset;
+    if (vb_sz == 0) return;
+
+    cmdbuf_.bindVtxBuffer(0, vb_base + vb_off, vb_sz);
     cmdbuf_.bindVtxBufferState({DkVtxBufferState{stride, 0}});
-    cmdbuf_.bindIdxBuffer(DkIdxFormat_Uint16, base + ibit->second.offset);
+    cmdbuf_.bindIdxBuffer(DkIdxFormat_Uint16, ib_base + ib_off);
     cmdbuf_.drawIndexed(DkPrimitive_Triangles, index_count, 1, 0, 0, 0);
 }
 

@@ -45,11 +45,17 @@ public:
     void bind_texture(uint32_t stage, TextureHandle tex) override;
     void draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count) override;
 
+    bool default_shaders_loaded() const { return default_shaders_loaded_; }
+    uint32_t tex_pool_used_bytes() const { return tex_cursor_; }
+
 private:
     struct DkBuf {
         uint32_t offset = 0;
         size_t size = 0;
+        bool dynamic = false;
         bool is_index = false;
+        uint32_t active_offset = 0;
+        size_t active_size = 0;
     };
 
     struct DkTex {
@@ -84,6 +90,7 @@ private:
     dk::UniqueMemBlock cmdbuf_memblock_;
     dk::UniqueMemBlock upload_cmd_memblock_;
     dk::UniqueMemBlock data_memblock_;
+    dk::UniqueMemBlock dynamic_ring_memblock_;
     dk::UniqueCmdBuf cmdbuf_;
     dk::UniqueCmdBuf upload_cmdbuf_;
     dk::UniqueSwapchain swapchain_;
@@ -94,6 +101,7 @@ private:
     dk::Shader default_fs_{};
 
     uint32_t data_cursor_ = 0;
+    uint32_t dynamic_ring_cursor_ = 0;
     uint32_t tex_cursor_ = 0;
     uint32_t code_cursor_ = 0;
     uint32_t next_desc_slot_ = 1; // slot 0 reserved for 1x1 white fallback
