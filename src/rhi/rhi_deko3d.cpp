@@ -117,7 +117,9 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
     width_ = width;
     height_ = height;
 
-    device_ = dk::DeviceMaker{}.create();
+    device_ = dk::DeviceMaker{}
+        .setFlags(DkDeviceFlags_DepthMinusOneToOne | DkDeviceFlags_OriginLowerLeft)
+        .create();
     queue_ = dk::QueueMaker{device_}.setFlags(DkQueueFlags_Graphics).create();
 
     dk::ImageLayout fb_layout;

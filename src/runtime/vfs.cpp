@@ -2,12 +2,57 @@
 
 #include <algorithm>
 #include <cctype>
-#include <filesystem>
+#include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 
 namespace zweinx::runtime {
-namespace fs = std::filesystem;
+namespace {
+
+void walk_posix_dir(const std::string& full_dir,
+                    const std::string& rel_prefix,
+                    std::unordered_map<std::string, std::string>& index) {
+    DIR* dir = ::opendir(full_dir.c_str());
+    if (!dir) return;
+    while (struct dirent* ent = ::readdir(dir)) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        const std::string name = ent->d_name;
+        const std::string full_path = (!full_dir.empty() && full_dir.back() == '/')
+                                          ? (full_dir + name)
+                                          : (full_dir + "/" + name);
+        const std::string rel_path = rel_prefix.empty() ? name : (rel_prefix + "/" + name);
+
+        bool is_dir = false;
+        bool is_reg = false;
+#if defined(DT_DIR) && defined(DT_REG)
+        if (ent->d_type == DT_DIR) {
+            is_dir = true;
+        } else if (ent->d_type == DT_REG) {
+            is_reg = true;
+        } else
+#endif
+        {
+            struct stat st{};
+            if (::stat(full_path.c_str(), &st) == 0) {
+                is_dir = S_ISDIR(st.st_mode);
+                is_reg = S_ISREG(st.st_mode);
+            }
+        }
+
+        if (is_dir) {
+            walk_posix_dir(full_path, rel_path, index);
+        } else if (is_reg) {
+            index.emplace(Vfs::normalize_key(rel_path), full_path);
+        }
+    }
+    ::closedir(dir);
+}
+
+} // namespace
 
 std::string Vfs::normalize_key(const std::string& path) {
     std::string raw;
@@ -45,22 +90,7 @@ std::string Vfs::normalize_key(const std::string& path) {
 bool Vfs::mount_directory(const std::string& root_dir) {
     index_.clear();
     root_dir_ = root_dir;
-    std::error_code ec;
-    if (!fs::exists(root_dir, ec) || !fs::is_directory(root_dir, ec)) {
-        return false;
-    }
-
-    for (auto it = fs::recursive_directory_iterator(root_dir, fs::directory_options::skip_permission_denied, ec);
-         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (!it->is_regular_file(ec)) {
-            continue;
-        }
-        const auto rel = fs::relative(it->path(), root_dir, ec);
-        if (ec) {
-            continue;
-        }
-        index_.emplace(normalize_key(rel.generic_string()), it->path().string());
-    }
+    walk_posix_dir(root_dir, "", index_);
     return !index_.empty();
 }
 

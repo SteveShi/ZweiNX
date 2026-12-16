@@ -72,10 +72,12 @@ void poll_switch_pad(PadState& pad, zweinx::hle::InputSnapshot& snap) {
 }
 
 void show_error_console(const char* msg) {
-    consoleInit(nullptr);
-    std::printf("ZweiNX (Nintendo Switch AArch64)\n");
-    std::printf("================================\n\n%s\n\nPress + to exit.\n", msg);
-    consoleUpdate(nullptr);
+    PrintConsole* con = consoleInit(nullptr);
+    if (con) {
+        std::printf("ZweiNX (Nintendo Switch AArch64)\n");
+        std::printf("================================\n\n%s\n\nPress + to exit.\n", msg);
+        consoleUpdate(nullptr);
+    }
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
@@ -83,24 +85,29 @@ void show_error_console(const char* msg) {
     while (appletMainLoop()) {
         padUpdate(&pad);
         if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
-        consoleUpdate(nullptr);
+        if (con) consoleUpdate(nullptr);
     }
-    consoleExit(nullptr);
+    if (con) consoleExit(nullptr);
 }
 
 } // namespace
 
 int main(int, char**) {
-    romfsInit();
+    const Result romfs_rc = romfsInit();
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
 
     zweinx::runtime::Vfs vfs;
-    const bool mounted = vfs.mount_directory("romfs:/") || vfs.mount_directory("sdmc:/switch/ZweiNX");
+    const bool mounted = (R_SUCCEEDED(romfs_rc) && vfs.mount_directory("romfs:/")) ||
+                         vfs.mount_directory("sdmc:/switch/ZweiNX");
     if (!mounted) {
-        show_error_console("Game data missing at romfs:/ or sdmc:/switch/ZweiNX.");
-        romfsExit();
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "Game data missing at romfs:/ or sdmc:/switch/ZweiNX.\nromfsInit rc = 0x%08X",
+                      static_cast<unsigned int>(romfs_rc));
+        show_error_console(buf);
+        if (R_SUCCEEDED(romfs_rc)) romfsExit();
         return 0;
     }
 
