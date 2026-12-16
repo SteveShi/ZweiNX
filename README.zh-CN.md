@@ -23,6 +23,7 @@
 - `tools/`：`ZWEI2PDX9.exe` 元数据提取器、73 段 DX9 汇编→GLSL 4.50 转译器、x86-32→C++20 静态重编译器（`x86_lifter.py`）。
 - `nx/`：全内存 `.nsp` 打包用 NPDM 元数据清单（`ZweiNX.json`）。
 - `scripts/build-switch.sh`：Apple `container`（`docker.io/devkitpro/devkita64:latest`）一键 Switch 编译与 `.dksh` 着色器编译脚本。
+- `scripts/run-nxlink.sh`：NRO 增量编译与 `nxlink` TCP 实时日志推送脚本。
 - `scripts/package-nsp.sh`：个人自用 `.nsp` 打包脚本，调用 `hacBrewPack` 只读挂载本机游戏目录与外部 `prod.keys`。
 
 ## 编译与验收
@@ -45,7 +46,15 @@ cmake --build build
 ./scripts/build-switch.sh
 ```
 
-构建产物位于 `build-nx/`：`ZweiNX.nro`、`exefs/main`（NSO）、`exefs/main.npdm`、`control.nacp` 与 `uam` 编译生成的 Maxwell `.dksh` 着色器。
+构建产物位于 `build-nx/`：`ZweiNX.nro`（内嵌 `.dksh` 着色器）、`exefs/main`（NSO）、`exefs/main.npdm`、`control.nacp` 与 `uam` 编译生成的 Maxwell `.dksh` 着色器。
+
+### NRO 与 `nxlink` 快速迭代
+
+拷贝 `ZWEI2PDX9.exe`、`data/`、`bgm/`、`wav/`、`bin/` 至 `sdmc:/switch/ZweiNX/`。按住 `R` 启动任意游戏进入全内存 Homebrew Menu，按 `Y` 开启 NetLoader，执行：
+
+```bash
+./scripts/run-nxlink.sh <Switch_IP>
+```
 
 ### 个人自用 `.nsp` 打包
 

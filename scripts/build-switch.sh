@@ -18,13 +18,8 @@ container run --rm \
       -DNINTENDO_SWITCH=ON
     cmake --build /work/build-nx -j 4
 
-    mkdir -p /work/build-nx/exefs /work/build-nx/shaders
+    mkdir -p /work/build-nx/exefs /work/build-nx/shaders /work/build-nx/nro_romfs/shaders
     nacptool --create "Zwei: The Ilvard Insurrection" "Nihon Falcom / ZweiNX" "0.1.0" /work/build-nx/control.nacp --titleid=01005a5745492000
-    elf2nro /work/build-nx/ZweiNX.elf /work/build-nx/ZweiNX.nro \
-      --icon=/work/assets/icon.jpg \
-      --nacp=/work/build-nx/control.nacp
-    elf2nso /work/build-nx/ZweiNX.elf /work/build-nx/exefs/main
-    npdmtool /work/nx/ZweiNX.json /work/build-nx/exefs/main.npdm
 
     uam -s vert /work/shaders/default_ui.vert -o /work/build-nx/shaders/default_ui_vsh.dksh
     uam -s frag /work/shaders/default_ui.frag -o /work/build-nx/shaders/default_ui_fsh.dksh
@@ -52,6 +47,14 @@ container run --rm \
       done
       echo "uam compiled shaders: ok=${ok} fail=${fail}"
     fi
+
+    cp -f /work/build-nx/shaders/*.dksh /work/build-nx/nro_romfs/shaders/
+    elf2nro /work/build-nx/ZweiNX.elf /work/build-nx/ZweiNX.nro \
+      --icon=/work/assets/icon.jpg \
+      --nacp=/work/build-nx/control.nacp \
+      --romfsdir=/work/build-nx/nro_romfs
+    elf2nso /work/build-nx/ZweiNX.elf /work/build-nx/exefs/main
+    npdmtool /work/nx/ZweiNX.json /work/build-nx/exefs/main.npdm
 
     ls -lh /work/build-nx/ZweiNX.nro /work/build-nx/control.nacp /work/build-nx/exefs/main /work/build-nx/exefs/main.npdm
   '

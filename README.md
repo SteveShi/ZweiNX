@@ -23,6 +23,7 @@ Static recompilation and native Nintendo Switch (Gen 1) port project for **Zwei:
 - `tools/`: PE metadata extractor, 73-shader DX9 ASM to GLSL 4.50 translator, and x86-32 to C++20 static lifter (`x86_lifter.py`).
 - `nx/`: NPDM title metadata (`ZweiNX.json`) for full-RAM `.nsp` packaging.
 - `scripts/build-switch.sh`: Apple `container` (`docker.io/devkitpro/devkita64:latest`) build and shader compilation pipeline.
+- `scripts/run-nxlink.sh`: Fast NRO build and TCP log streaming launcher via `nxlink`.
 - `scripts/package-nsp.sh`: Personal-use `.nsp` packager via `hacBrewPack` (mounts local game assets and external `prod.keys` read-only).
 
 ## Build & Verify
@@ -45,7 +46,15 @@ cmake --build build
 ./scripts/build-switch.sh
 ```
 
-Produces `build-nx/ZweiNX.nro`, `build-nx/exefs/main` (NSO), `build-nx/exefs/main.npdm`, `build-nx/control.nacp`, and compiled Maxwell `.dksh` shaders (when GLSL outputs exist under `extracted/shaders/glsl/`).
+Produces `build-nx/ZweiNX.nro` (with embedded `.dksh` shaders), `build-nx/exefs/main` (NSO), `build-nx/exefs/main.npdm`, `build-nx/control.nacp`, and compiled Maxwell `.dksh` shaders.
+
+### Fast NRO Iteration via `nxlink`
+
+Copy `ZWEI2PDX9.exe`, `data/`, `bgm/`, `wav/`, and `bin/` into `sdmc:/switch/ZweiNX/`. Open Homebrew Menu via Title Takeover (hold `R` while launching a title), press `Y` for NetLoader, and run:
+
+```bash
+./scripts/run-nxlink.sh <switch_ip>
+```
 
 ### Personal `.nsp` Packaging
 

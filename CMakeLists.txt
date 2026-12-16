@@ -57,6 +57,7 @@ if(NINTENDO_SWITCH)
         src/rhi/rhi_deko3d.cpp
     )
     target_link_libraries(ZweiNX PRIVATE zweinx_core deko3d nx m)
+    target_link_options(ZweiNX PRIVATE -Wl,--wrap=abort)
     if(TARGET zweinx_recomp)
         target_link_libraries(ZweiNX PRIVATE zweinx_recomp)
         target_compile_definitions(ZweiNX PRIVATE ZWEINX_HAS_RECOMP=1)

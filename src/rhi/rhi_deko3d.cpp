@@ -132,11 +132,15 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
     if (initialized_) return true;
     width_ = width;
     height_ = height;
+    std::printf("[Deko3d] init %ux%u start\n", width_, height_);
+    std::fflush(stdout);
 
     device_ = dk::DeviceMaker{}
         .setFlags(DkDeviceFlags_DepthMinusOneToOne | DkDeviceFlags_OriginLowerLeft)
         .create();
     queue_ = dk::QueueMaker{device_}.setFlags(DkQueueFlags_Graphics).create();
+    std::printf("[Deko3d] device+queue ok\n");
+    std::fflush(stdout);
 
     dk::ImageLayout fb_layout;
     dk::ImageLayoutMaker{device_}
@@ -238,6 +242,8 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
     const bool fs_ok = load_dksh_file("romfs:/shaders/default_ui_fsh.dksh", default_fs_) ||
                        load_dksh_file("sdmc:/switch/ZweiNX/shaders/default_ui_fsh.dksh", default_fs_);
     default_shaders_loaded_ = vs_ok && fs_ok;
+    std::printf("[Deko3d] init complete | vs_ok=%d fs_ok=%d\n", vs_ok ? 1 : 0, fs_ok ? 1 : 0);
+    std::fflush(stdout);
 
     return true;
 }
@@ -309,6 +315,13 @@ void Deko3dBackend::end_frame_and_present() {
     queue_.presentImage(swapchain_, current_slot_);
     // Wait for GPU completion so dynamic_ring_memblock_ resets safely next frame.
     queue_.waitIdle();
+    static uint32_t s_present_log = 0;
+    ++s_present_log;
+    if (s_present_log <= 3u || (s_present_log % 300u) == 0u) {
+        std::printf("[Deko3d] presented frame #%u | texPool=%u MiB\n",
+                    s_present_log, tex_cursor_ / (1024u * 1024u));
+        std::fflush(stdout);
+    }
     current_slot_ = -1;
     in_frame_ = false;
 }
