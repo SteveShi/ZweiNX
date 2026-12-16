@@ -53,7 +53,7 @@ const uint8_t* GuestArena::ptr(uint32_t va) const {
 uint32_t GuestArena::guest_heap_alloc(uint32_t bytes, uint32_t align) {
     const uint32_t mask = align > 1 ? (align - 1) : 0;
     const uint32_t aligned = (heap_cursor_ + mask) & ~mask;
-    if (!in_bounds(aligned, bytes)) {
+    if (static_cast<uint64_t>(aligned) + bytes > kHeapLimit || !in_bounds(aligned, bytes)) {
         return 0;
     }
     heap_cursor_ = aligned + bytes;

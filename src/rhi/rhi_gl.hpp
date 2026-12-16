@@ -52,6 +52,8 @@ private:
     };
     struct GlTexture {
         uint32_t gl_id = 0;
+        uint32_t fbo_id = 0;
+        uint32_t depth_rbo = 0;
         uint32_t width = 0;
         uint32_t height = 0;
     };
@@ -64,8 +66,10 @@ private:
     uint32_t default_vao_ = 0;
     uint32_t default_prog_ = 0;
     uint32_t offscreen_fbo_ = 0;
+    uint32_t active_fbo_ = 0;
     uint32_t offscreen_color_ = 0;
     uint32_t offscreen_depth_ = 0;
+    uint32_t white_tex_ = 0;
 
     uint32_t next_handle_ = 1;
     std::unordered_map<uint32_t, GlBuffer> buffers_;

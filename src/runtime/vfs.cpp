@@ -10,19 +10,34 @@ namespace zweinx::runtime {
 namespace fs = std::filesystem;
 
 std::string Vfs::normalize_key(const std::string& path) {
-    std::string out;
-    out.reserve(path.size());
+    std::string raw;
+    raw.reserve(path.size());
     for (char ch : path) {
-        if (ch == '\\') {
-            ch = '/';
+        if (ch == '\\') ch = '/';
+        raw.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    std::vector<std::string> parts;
+    size_t i = 0;
+    while (i < raw.size()) {
+        while (i < raw.size() && raw[i] == '/') ++i;
+        size_t j = i;
+        while (j < raw.size() && raw[j] != '/') ++j;
+        if (j > i) {
+            std::string seg = raw.substr(i, j - i);
+            if (seg == ".") {
+                // skip
+            } else if (seg == "..") {
+                if (!parts.empty()) parts.pop_back();
+            } else {
+                parts.push_back(std::move(seg));
+            }
         }
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        i = j;
     }
-    while (out.size() >= 2 && out[0] == '.' && out[1] == '/') {
-        out.erase(0, 2);
-    }
-    while (!out.empty() && out.front() == '/') {
-        out.erase(0, 1);
+    std::string out;
+    for (size_t k = 0; k < parts.size(); ++k) {
+        if (k > 0) out.push_back('/');
+        out += parts[k];
     }
     return out;
 }

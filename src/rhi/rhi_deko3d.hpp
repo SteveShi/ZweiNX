@@ -4,6 +4,7 @@
 
 #include <deko3d.hpp>
 #include <array>
+#include <string>
 #include <unordered_map>
 
 namespace zweinx::rhi {
@@ -11,6 +12,8 @@ namespace zweinx::rhi {
 class Deko3dBackend final : public Backend {
 public:
     static constexpr uint32_t kNumFramebuffers = 2;
+    static constexpr uint32_t kMaxTextures = 1024;
+    static constexpr uint32_t kMaxSamplers = 16;
 
     Deko3dBackend() = default;
     ~Deko3dBackend() override;
@@ -49,23 +52,55 @@ private:
         bool is_index = false;
     };
 
+    struct DkTex {
+        dk::Image image{};
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t desc_slot = 0;
+        bool render_target = false;
+    };
+
+    bool load_dksh_file(const std::string& path, dk::Shader& out_shader);
+    void upload_rgba_to_image(const dk::Image& img, uint32_t w, uint32_t h, const void* data, size_t size);
+    void bind_active_render_target();
+
     bool initialized_ = false;
+    bool in_frame_ = false;
+    bool default_shaders_loaded_ = false;
     uint32_t width_ = 1280;
     uint32_t height_ = 720;
     int current_slot_ = -1;
+    TextureHandle active_rt_ = 0;
+    TextureHandle bound_tex0_ = 0;
 
     dk::UniqueDevice device_;
     dk::UniqueQueue queue_;
     dk::UniqueMemBlock fb_memblock_;
+    dk::UniqueMemBlock tex_memblock_;
+    dk::UniqueMemBlock staging_memblock_;
+    dk::UniqueMemBlock code_memblock_;
+    dk::UniqueMemBlock desc_memblock_;
+    dk::UniqueMemBlock ubo_memblock_;
     dk::UniqueMemBlock cmdbuf_memblock_;
+    dk::UniqueMemBlock upload_cmd_memblock_;
     dk::UniqueMemBlock data_memblock_;
     dk::UniqueCmdBuf cmdbuf_;
+    dk::UniqueCmdBuf upload_cmdbuf_;
     dk::UniqueSwapchain swapchain_;
     std::array<dk::Image, kNumFramebuffers> framebuffers_{};
+    dk::Image depth_buffer_{};
+    dk::Image white_image_{};
+    dk::Shader default_vs_{};
+    dk::Shader default_fs_{};
 
     uint32_t data_cursor_ = 0;
+    uint32_t tex_cursor_ = 0;
+    uint32_t code_cursor_ = 0;
+    uint32_t next_desc_slot_ = 1; // slot 0 reserved for 1x1 white fallback
     uint32_t next_handle_ = 1;
+    uint32_t sampler_set_offset_ = 0;
     std::unordered_map<uint32_t, DkBuf> buffers_;
+    std::unordered_map<uint32_t, DkTex> textures_;
 };
 
 } // namespace zweinx::rhi

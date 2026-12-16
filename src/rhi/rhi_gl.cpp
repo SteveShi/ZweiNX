@@ -19,20 +19,24 @@ constexpr const char* kDefaultVertGlsl = R"GLSL(
 #version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec2 aUv;
+layout(location = 2) in vec4 aColor;
 out vec2 vUv;
+out vec4 vColor;
 void main() {
     gl_Position = vec4(aPos, 1.0);
     vUv = aUv;
+    vColor = aColor;
 }
 )GLSL";
 
 constexpr const char* kDefaultFragGlsl = R"GLSL(
 #version 330 core
 in vec2 vUv;
+in vec4 vColor;
 uniform sampler2D uTex0;
 out vec4 FragColor;
 void main() {
-    FragColor = texture(uTex0, vUv);
+    FragColor = texture(uTex0, vUv) * vColor;
 }
 )GLSL";
 
@@ -105,6 +109,7 @@ bool GlBackend::init(uint32_t width, uint32_t height) {
 
     // Offscreen FBO ensures deterministic readback even under hidden macOS windows.
     glGenFramebuffers(1, &offscreen_fbo_);
+    active_fbo_ = offscreen_fbo_;
     glBindFramebuffer(GL_FRAMEBUFFER, offscreen_fbo_);
     glGenTextures(1, &offscreen_color_);
     glBindTexture(GL_TEXTURE_2D, offscreen_color_);
@@ -119,6 +124,13 @@ bool GlBackend::init(uint32_t width, uint32_t height) {
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(width_), static_cast<GLsizei>(height_));
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, offscreen_depth_);
 
+    const uint32_t white_px = 0xffffffffu;
+    glGenTextures(1, &white_tex_);
+    glBindTexture(GL_TEXTURE_2D, white_tex_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white_px);
+
     glViewport(0, 0, static_cast<GLsizei>(width_), static_cast<GLsizei>(height_));
     return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 }
@@ -128,11 +140,16 @@ void GlBackend::shutdown() {
         return;
     }
     for (auto& [_, b] : buffers_) glDeleteBuffers(1, &b.gl_id);
-    for (auto& [_, t] : textures_) glDeleteTextures(1, &t.gl_id);
+    for (auto& [_, t] : textures_) {
+        if (t.depth_rbo) glDeleteRenderbuffers(1, &t.depth_rbo);
+        if (t.fbo_id) glDeleteFramebuffers(1, &t.fbo_id);
+        glDeleteTextures(1, &t.gl_id);
+    }
     buffers_.clear();
     textures_.clear();
     if (offscreen_depth_) glDeleteRenderbuffers(1, &offscreen_depth_);
     if (offscreen_color_) glDeleteTextures(1, &offscreen_color_);
+    if (white_tex_) glDeleteTextures(1, &white_tex_);
     if (offscreen_fbo_) glDeleteFramebuffers(1, &offscreen_fbo_);
     if (default_prog_) glDeleteProgram(default_prog_);
     if (default_vao_) glDeleteVertexArrays(1, &default_vao_);
@@ -146,8 +163,7 @@ void GlBackend::shutdown() {
 }
 
 void GlBackend::begin_frame() {
-    glBindFramebuffer(GL_FRAMEBUFFER, offscreen_fbo_);
-    glViewport(0, 0, static_cast<GLsizei>(width_), static_cast<GLsizei>(height_));
+    glBindFramebuffer(GL_FRAMEBUFFER, active_fbo_ ? active_fbo_ : offscreen_fbo_);
 }
 
 void GlBackend::end_frame_and_present() {
@@ -208,16 +224,29 @@ void GlBackend::destroy_buffer(BufferHandle h) {
     buffers_.erase(it);
 }
 
-TextureHandle GlBackend::create_texture(uint32_t width, uint32_t height, TextureFormat /*fmt*/, bool /*render_target*/) {
+TextureHandle GlBackend::create_texture(uint32_t width, uint32_t height, TextureFormat /*fmt*/, bool render_target) {
     uint32_t id = 0;
     glGenTextures(1, &id);
     glBindTexture(GL_TEXTURE_2D, id);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(width), static_cast<GLsizei>(height),
                  0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    GlTexture tex{id, 0, 0, width, height};
+    if (render_target) {
+        glGenFramebuffers(1, &tex.fbo_id);
+        glBindFramebuffer(GL_FRAMEBUFFER, tex.fbo_id);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, id, 0);
+        glGenRenderbuffers(1, &tex.depth_rbo);
+        glBindRenderbuffer(GL_RENDERBUFFER, tex.depth_rbo);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, tex.depth_rbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, offscreen_fbo_);
+    }
     const uint32_t h = next_handle_++;
-    textures_[h] = GlTexture{id, width, height};
+    textures_[h] = tex;
     return h;
 }
 
@@ -232,12 +261,29 @@ void GlBackend::update_texture(TextureHandle h, const void* data, size_t /*size*
 void GlBackend::destroy_texture(TextureHandle h) {
     auto it = textures_.find(h);
     if (it == textures_.end()) return;
+    if (it->second.depth_rbo) glDeleteRenderbuffers(1, &it->second.depth_rbo);
+    if (it->second.fbo_id) glDeleteFramebuffers(1, &it->second.fbo_id);
     glDeleteTextures(1, &it->second.gl_id);
     textures_.erase(it);
 }
 
-void GlBackend::set_render_target(TextureHandle /*color*/, TextureHandle /*depth*/) {
-    glBindFramebuffer(GL_FRAMEBUFFER, offscreen_fbo_);
+void GlBackend::set_render_target(TextureHandle color, TextureHandle /*depth*/) {
+    if (color == 0) {
+        active_fbo_ = offscreen_fbo_;
+        glBindFramebuffer(GL_FRAMEBUFFER, active_fbo_);
+        glViewport(0, 0, static_cast<GLsizei>(width_), static_cast<GLsizei>(height_));
+        return;
+    }
+    auto it = textures_.find(color);
+    if (it != textures_.end() && it->second.fbo_id != 0) {
+        active_fbo_ = it->second.fbo_id;
+        glBindFramebuffer(GL_FRAMEBUFFER, active_fbo_);
+        glViewport(0, 0, static_cast<GLsizei>(it->second.width), static_cast<GLsizei>(it->second.height));
+    } else {
+        active_fbo_ = offscreen_fbo_;
+        glBindFramebuffer(GL_FRAMEBUFFER, active_fbo_);
+        glViewport(0, 0, static_cast<GLsizei>(width_), static_cast<GLsizei>(height_));
+    }
 }
 
 ShaderHandle GlBackend::load_shader_pair(uint32_t /*vs_id*/, uint32_t /*ps_id*/) {
@@ -258,25 +304,45 @@ void GlBackend::set_ps_constants(uint32_t start_reg, const float* vec4_data, uin
     std::memcpy(ps_consts_.data() + start_reg * 4u, vec4_data, vec4_count * 16u);
 }
 
+GLenum map_d3d_blend(uint8_t f) {
+    switch (f) {
+        case 1: return GL_ZERO;
+        case 2: return GL_ONE;
+        case 3: return GL_SRC_COLOR;
+        case 4: return GL_ONE_MINUS_SRC_COLOR;
+        case 5: return GL_SRC_ALPHA;
+        case 6: return GL_ONE_MINUS_SRC_ALPHA;
+        case 7: return GL_DST_ALPHA;
+        case 8: return GL_ONE_MINUS_DST_ALPHA;
+        case 9: return GL_DST_COLOR;
+        case 10: return GL_ONE_MINUS_DST_COLOR;
+        default: return GL_ONE;
+    }
+}
+
 void GlBackend::set_blend_state(const BlendState& state) {
     if (state.enabled) {
         glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glBlendFunc(map_d3d_blend(state.src_factor), map_d3d_blend(state.dst_factor));
     } else {
         glDisable(GL_BLEND);
     }
 }
 
 void GlBackend::set_depth_state(const DepthState& state) {
-    if (state.test_enabled) glEnable(GL_DEPTH_TEST);
-    else glDisable(GL_DEPTH_TEST);
+    if (state.test_enabled) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+    }
     glDepthMask(state.write_enabled ? GL_TRUE : GL_FALSE);
 }
 
 void GlBackend::bind_texture(uint32_t stage, TextureHandle tex) {
     glActiveTexture(GL_TEXTURE0 + stage);
     auto it = textures_.find(tex);
-    glBindTexture(GL_TEXTURE_2D, it != textures_.end() ? it->second.gl_id : 0);
+    glBindTexture(GL_TEXTURE_2D, it != textures_.end() ? it->second.gl_id : white_tex_);
 }
 
 void GlBackend::draw_indexed(PrimitiveTopology /*topo*/, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count) {
@@ -294,6 +360,13 @@ void GlBackend::draw_indexed(PrimitiveTopology /*topo*/, BufferHandle vb, uint32
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(stride), reinterpret_cast<void*>(0));
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(stride), reinterpret_cast<void*>(12));
+    if (stride >= 36) {
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, static_cast<GLsizei>(stride), reinterpret_cast<void*>(20));
+    } else {
+        glDisableVertexAttribArray(2);
+        glVertexAttrib4f(2, 1.0f, 1.0f, 1.0f, 1.0f);
+    }
 
     glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(index_count), GL_UNSIGNED_SHORT, nullptr);
 }
