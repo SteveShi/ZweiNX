@@ -1,4 +1,7 @@
+#include "hle/d3d9_hle.hpp"
+#include "hle/win32_hle.hpp"
 #include "packs/packs.hpp"
+#include "rhi/rhi_deko3d.hpp"
 #include "runtime/guest_arena.hpp"
 #include "runtime/vfs.hpp"
 
@@ -57,6 +60,10 @@ int main(int, char**) {
             if (arena.load_pe32(*exe_path, err)) {
                 std::printf("GuestArena loaded ZWEI2PDX9.exe: EP=0x%08X sections=%zu imports=%zu\n",
                             arena.entry_point_va(), arena.sections().size(), arena.imports().size());
+                zweinx::hle::D3D9Hle d3d9(arena, nullptr);
+                zweinx::hle::Win32Hle win32(arena, vfs, d3d9);
+                win32.bind_imports_from_arena();
+                std::printf("Win32Hle ready: %zu IAT bindings active\n", win32.bound_import_count());
             } else {
                 std::printf("GuestArena load error: %s\n", err.c_str());
             }
