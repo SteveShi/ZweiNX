@@ -50,6 +50,7 @@ public:
     }
     void set_force_chinese_lang(bool enable) { force_chinese_lang_ = enable; }
     void set_save_dir(const std::string& dir) { save_dir_ = dir; }
+    void set_save_commit_callback(std::function<void()> cb) { save_commit_cb_ = std::move(cb); }
     void set_max_present_frames(uint32_t max_frames) { max_present_frames_ = max_frames; }
     void set_virtual_frame_clock(bool enable) { virtual_frame_clock_ = enable; }
     void set_max_iat_calls(uint64_t max_iat) { max_iat_calls_ = max_iat; }
@@ -201,6 +202,7 @@ private:
 
     InputSnapshot input_{};
     std::function<void(InputSnapshot&)> input_poll_cb_;
+    std::function<void()> save_commit_cb_;
 
     uint32_t next_aux_stub_va_ = kAuxComStubBase;
     uint32_t galaxy_obj_va_ = 0;

@@ -75,7 +75,8 @@ std::string resolve_save_path(const std::string& save_dir, const std::string& gu
     std::string p = normalize_slashes(guest_path);
     if (p.empty()) return base;
 
-    if (p == base || (p.size() > base.size() && p.compare(0, base.size(), base) == 0 && p[base.size()] == '/')) {
+    if (p == base || (p.size() > base.size() && p.compare(0, base.size(), base) == 0 &&
+                      (base.back() == '/' || p[base.size()] == '/'))) {
         return p;
     }
 
@@ -796,6 +797,7 @@ void Win32Hle::bind_imports_from_arena() {
                 auto it = open_files_.find(read_arg(ctx, 0));
                 if (it != open_files_.end() && it->second.fp) {
                     std::fflush(it->second.fp);
+                    if (it->second.writable && save_commit_cb_) save_commit_cb_();
                 }
                 ret_stdcall(ctx, 1, 1);
             });
@@ -813,6 +815,7 @@ void Win32Hle::bind_imports_from_arena() {
                     std::filesystem::resize_file(it->second.host_path, static_cast<uintmax_t>(pos), ec);
                     if (!ec) {
                         it->second.size = static_cast<size_t>(pos);
+                        if (save_commit_cb_) save_commit_cb_();
                         ret_stdcall(ctx, 1, 1);
                         return;
                     }
@@ -869,6 +872,7 @@ void Win32Hle::bind_imports_from_arena() {
                 ensure_posix_dir(target);
                 struct stat st{};
                 if (::stat(target.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                    if (save_commit_cb_) save_commit_cb_();
                     ret_stdcall(ctx, 2, 1);
                 } else {
                     last_error_ = 3; // ERROR_PATH_NOT_FOUND
@@ -1012,8 +1016,10 @@ void Win32Hle::bind_imports_from_arena() {
                 const uint32_t h = read_arg(ctx, 0);
                 auto it = open_files_.find(h);
                 if (it != open_files_.end()) {
+                    const bool was_writable = it->second.writable;
                     if (it->second.fp) std::fclose(it->second.fp);
                     open_files_.erase(it);
+                    if (was_writable && save_commit_cb_) save_commit_cb_();
                 }
                 ret_stdcall(ctx, 1, 1);
             });

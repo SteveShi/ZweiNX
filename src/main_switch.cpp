@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <exception>
 #include <memory>
 #include <string>
@@ -178,6 +179,49 @@ void show_error_console(const char* msg) {
         if (con) consoleUpdate(nullptr);
     }
     if (con) consoleExit(nullptr);
+}
+
+bool dir_has_entries(const char* dir_path) {
+    DIR* d = ::opendir(dir_path);
+    if (!d) return false;
+    bool found = false;
+    while (struct dirent* ent = ::readdir(d)) {
+        if (std::strcmp(ent->d_name, ".") != 0 && std::strcmp(ent->d_name, "..") != 0) {
+            found = true;
+            break;
+        }
+    }
+    ::closedir(d);
+    return found;
+}
+
+void copy_dir_recursive(const std::string& src_dir, const std::string& dst_dir) {
+    DIR* d = ::opendir(src_dir.c_str());
+    if (!d) return;
+    while (struct dirent* ent = ::readdir(d)) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        const std::string s = (src_dir.back() == '/') ? (src_dir + ent->d_name) : (src_dir + "/" + ent->d_name);
+        const std::string t = (dst_dir.back() == '/') ? (dst_dir + ent->d_name) : (dst_dir + "/" + ent->d_name);
+        struct stat st{};
+        if (::stat(s.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            ::mkdir(t.c_str(), 0755);
+            copy_dir_recursive(s, t);
+        } else if (S_ISREG(st.st_mode)) {
+            std::FILE* in = std::fopen(s.c_str(), "rb");
+            std::FILE* out = in ? std::fopen(t.c_str(), "wb") : nullptr;
+            if (in && out) {
+                uint8_t buf[16384];
+                size_t n = 0;
+                while ((n = std::fread(buf, 1, sizeof(buf), in)) > 0) {
+                    std::fwrite(buf, 1, n, out);
+                }
+            }
+            if (out) std::fclose(out);
+            if (in) std::fclose(in);
+        }
+    }
+    ::closedir(d);
 }
 
 } // namespace
@@ -386,13 +430,63 @@ int main(int, char**) {
 
 #ifdef ZWEINX_HAS_RECOMP
         trace_stage(7, "Initializing Deko3dBackend, D3D9Hle, Win32Hle...");
+        struct SaveMountGuard {
+            bool mounted = false;
+            ~SaveMountGuard() {
+                if (mounted) {
+                    fsdevCommitDevice("save");
+                    fsdevUnmountDevice("save");
+                }
+            }
+        } save_guard;
+
         auto deko = std::make_unique<zweinx::rhi::Deko3dBackend>();
         auto d3d9 = std::make_unique<zweinx::hle::D3D9Hle>(*arena, deko.get());
         auto win32 = std::make_unique<zweinx::hle::Win32Hle>(*arena, vfs, *d3d9);
         win32->bind_imports_from_arena();
         win32->set_display_resolution(disp_w, disp_h);
         win32->set_force_chinese_lang(true);
-        win32->set_save_dir("sdmc:/switch/ZweiNX/save");
+        std::string active_save_dir = "sdmc:/switch/ZweiNX/save";
+        if (envIsNso()) {
+            const Result acc_rc = accountInitialize(AccountServiceType_Application);
+            if (R_SUCCEEDED(acc_rc)) {
+                AccountUid uid{};
+                Result uid_rc = accountGetPreselectedUser(&uid);
+                if (R_FAILED(uid_rc) || !accountUidIsValid(&uid)) {
+                    uid_rc = accountGetLastOpenedUser(&uid);
+                }
+                if (R_FAILED(uid_rc) || !accountUidIsValid(&uid)) {
+                    s32 total = 0;
+                    uid_rc = accountListAllUsers(&uid, 1, &total);
+                }
+                accountExit();
+                if (R_SUCCEEDED(uid_rc) && accountUidIsValid(&uid)) {
+                    const Result sm_rc = fsdevMountSaveData("save", 0x01005a5745492000ull, uid);
+                    if (R_SUCCEEDED(sm_rc)) {
+                        save_guard.mounted = true;
+                        active_save_dir = "save:/";
+                        if (!dir_has_entries("save:/") && dir_has_entries("sdmc:/switch/ZweiNX/save")) {
+                            copy_dir_recursive("sdmc:/switch/ZweiNX/save", "save:/");
+                            fsdevCommitDevice("save");
+                            trace_stage(7, "Migrated legacy saves from sdmc:/switch/ZweiNX/save -> save:/");
+                        }
+                        trace_stage(7, "Mounted Switch standard user save: save:/");
+                    } else {
+                        trace_stage(7, "fsdevMountSaveData failed rc=0x%08X, fallback to sdmc", static_cast<unsigned int>(sm_rc));
+                    }
+                } else {
+                    trace_stage(7, "No valid AccountUid (rc=0x%08X), fallback to sdmc", static_cast<unsigned int>(uid_rc));
+                }
+            } else {
+                trace_stage(7, "accountInitialize failed rc=0x%08X, fallback to sdmc", static_cast<unsigned int>(acc_rc));
+            }
+        }
+        win32->set_save_dir(active_save_dir);
+        if (save_guard.mounted) {
+            win32->set_save_commit_callback([]() {
+                fsdevCommitDevice("save");
+            });
+        }
         win32->set_input_poll_callback([&pad](zweinx::hle::InputSnapshot& snap) {
             poll_switch_pad(pad, snap);
         });
