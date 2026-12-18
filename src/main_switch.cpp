@@ -208,9 +208,14 @@ int main(int, char**) {
     svcGetInfo(&total_mem, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&used_mem, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     const AppletType atype = appletGetAppletType();
+    const AppletOperationMode op_mode = appletGetOperationMode();
+    const bool is_docked = (op_mode == AppletOperationMode_Console);
+    const uint32_t disp_w = is_docked ? 1920u : 1280u;
+    const uint32_t disp_h = is_docked ? 1080u : 720u;
 
-    trace_stage(1, "Boot start | appletType=%d | totalMem=%llu MiB | usedMem=%llu MiB | nxlink=%d",
+    trace_stage(1, "Boot start | appletType=%d | opMode=%d (%ux%u) | totalMem=%llu MiB | usedMem=%llu MiB | nxlink=%d",
                 static_cast<int>(atype),
+                static_cast<int>(op_mode), disp_w, disp_h,
                 static_cast<unsigned long long>(total_mem / (1024ull * 1024ull)),
                 static_cast<unsigned long long>(used_mem / (1024ull * 1024ull)),
                 nxlink_fd);
@@ -385,6 +390,7 @@ int main(int, char**) {
         auto d3d9 = std::make_unique<zweinx::hle::D3D9Hle>(*arena, deko.get());
         auto win32 = std::make_unique<zweinx::hle::Win32Hle>(*arena, vfs, *d3d9);
         win32->bind_imports_from_arena();
+        win32->set_display_resolution(disp_w, disp_h);
         win32->set_force_chinese_lang(true);
         win32->set_save_dir("sdmc:/switch/ZweiNX/save");
         win32->set_input_poll_callback([&pad](zweinx::hle::InputSnapshot& snap) {

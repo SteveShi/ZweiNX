@@ -95,6 +95,9 @@ public:
     virtual void set_sampler_wrap(uint32_t stage, bool clamp_u, bool clamp_v) {
         (void)stage; (void)clamp_u; (void)clamp_v;
     }
+    virtual void set_sampler_filter(uint32_t stage, bool point_filter, bool no_mip) {
+        (void)stage; (void)point_filter; (void)no_mip;
+    }
     virtual void draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count,
                               uint32_t start_index = 0, int32_t base_vertex = 0,
                               VertexLayout layout = VertexLayout::UiSimple, bool index_32bit = false) = 0;

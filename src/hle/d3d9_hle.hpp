@@ -20,6 +20,11 @@ public:
 
     D3D9Hle(runtime::GuestArena& arena, rhi::Backend* rhi_backend);
 
+    void set_display_resolution(uint32_t w, uint32_t h) {
+        screen_w_ = active_rt_w_ = w;
+        screen_h_ = active_rt_h_ = h;
+    }
+
     uint32_t create_d3d9(uint32_t sdk_version);
     uint32_t assemble_shader(const char* src, uint32_t src_len, uint32_t out_buf_ptr_va);
 

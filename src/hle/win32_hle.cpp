@@ -825,8 +825,8 @@ void Win32Hle::bind_imports_from_arena() {
                 uint32_t res = read_arg(ctx, 2);
                 if (force_chinese_lang_ && key == "GAMELANG") res = 1;
                 else if (key == "WINMODE") res = 1;
-                else if (key == "SCREENW" || key == "RESOLUTION_W") res = 1280;
-                else if (key == "SCREENH" || key == "RESOLUTION_H") res = 720;
+                else if (key == "SCREENW" || key == "RESOLUTION_W") res = display_w_;
+                else if (key == "SCREENH" || key == "RESOLUTION_H") res = display_h_;
                 else if (key == "GAMEFPS") res = 60;
                 else if (key == "HDFONTS") res = 1;
                 else if (key == "HDASSETS") res = 1;
@@ -1248,8 +1248,8 @@ void Win32Hle::bind_imports_from_arena() {
                     uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
                     runtime::mem_w32(mem, r_va + 0, 0);
                     runtime::mem_w32(mem, r_va + 4, 0);
-                    runtime::mem_w32(mem, r_va + 8, 1280);
-                    runtime::mem_w32(mem, r_va + 12, 720);
+                    runtime::mem_w32(mem, r_va + 8, display_w_);
+                    runtime::mem_w32(mem, r_va + 12, display_h_);
                 }
                 ret_stdcall(ctx, 2, 1);
             });

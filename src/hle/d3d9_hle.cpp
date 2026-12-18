@@ -236,6 +236,9 @@ D3D9Hle::D3D9Hle(runtime::GuestArena& arena, rhi::Backend* rhi_backend)
         ss.fill(0u);
         ss[1] = 1u; // ADDRESSU = WRAP
         ss[2] = 1u; // ADDRESSV = WRAP
+        ss[5] = 2u; // MAGFILTER = LINEAR
+        ss[6] = 2u; // MINFILTER = LINEAR
+        ss[7] = 2u; // MIPFILTER = LINEAR
     }
 
     vs_has_ot1_.fill(false);
@@ -797,9 +800,12 @@ void D3D9Hle::transform_ff_pos(float& x, float& y, float& z, bool is_rhw, bool f
     if (is_rhw) {
         const float vw = current_vp_.width > 0.0f ? current_vp_.width : static_cast<float>(active_rt_w_);
         const float vh = current_vp_.height > 0.0f ? current_vp_.height : static_cast<float>(active_rt_h_);
-        x = ((x - current_vp_.x) / vw) * 2.0f - 1.0f;
-        y = flip_rtt_y ? (((y - current_vp_.y) / vh) * 2.0f - 1.0f)
-                       : (1.0f - ((y - current_vp_.y) / vh) * 2.0f);
+        // Direct3D 9 places screen pixel (0,0) center at (0.0,0.0); GL/deko3d place it at (0.5,0.5).
+        const float sx = x + 0.5f - current_vp_.x;
+        const float sy = y + 0.5f - current_vp_.y;
+        x = (sx / vw) * 2.0f - 1.0f;
+        y = flip_rtt_y ? ((sy / vh) * 2.0f - 1.0f)
+                       : (1.0f - (sy / vh) * 2.0f);
         z = std::clamp(z * 2.0f - 1.0f, -1.0f, 1.0f);
         return;
     }
@@ -953,8 +959,8 @@ void D3D9Hle::handle_d3d9(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t s
         case 7: { // EnumAdapterModes(this, Adapter, Format, Mode, pMode)
             const uint32_t pmode = arg_u32(arena_, ctx, 4);
             if (arena_.in_bounds(pmode, 16)) {
-                runtime::mem_w32(mem, pmode + 0, 1280);
-                runtime::mem_w32(mem, pmode + 4, 720);
+                runtime::mem_w32(mem, pmode + 0, screen_w_);
+                runtime::mem_w32(mem, pmode + 4, screen_h_);
                 runtime::mem_w32(mem, pmode + 8, 60);
                 runtime::mem_w32(mem, pmode + 12, 22);
             }
@@ -964,8 +970,8 @@ void D3D9Hle::handle_d3d9(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t s
         case 8: { // GetAdapterDisplayMode
             const uint32_t pmode = arg_u32(arena_, ctx, 2);
             if (arena_.in_bounds(pmode, 16)) {
-                runtime::mem_w32(mem, pmode + 0, 1280);
-                runtime::mem_w32(mem, pmode + 4, 720);
+                runtime::mem_w32(mem, pmode + 0, screen_w_);
+                runtime::mem_w32(mem, pmode + 4, screen_h_);
                 runtime::mem_w32(mem, pmode + 8, 60);
                 runtime::mem_w32(mem, pmode + 12, 22);
             }
@@ -982,7 +988,7 @@ void D3D9Hle::handle_d3d9(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t s
         case 16: { // CreateDevice
             const uint32_t pp_va = arg_u32(arena_, ctx, 5);
             const uint32_t out_dev_va = arg_u32(arena_, ctx, 6);
-            uint32_t w = 1280, h = 720;
+            uint32_t w = screen_w_, h = screen_h_;
             if (arena_.in_bounds(pp_va, 8)) {
                 const uint32_t pw = runtime::mem_r32(mem, pp_va);
                 const uint32_t ph = runtime::mem_r32(mem, pp_va + 4);
@@ -1538,8 +1544,17 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             if (samp < sampler_states_.size() && type < sampler_states_[samp].size()) {
                 if (sampler_states_[samp][type] != val) {
                     sampler_states_[samp][type] = val;
-                    if (rhi_ && (type == 1u || type == 2u)) { // D3DSAMP_ADDRESSU / D3DSAMP_ADDRESSV
-                        rhi_->set_sampler_wrap(samp, sampler_states_[samp][1u] == 3u, sampler_states_[samp][2u] == 3u);
+                    if (rhi_) {
+                        if (type == 1u || type == 2u) { // D3DSAMP_ADDRESSU / D3DSAMP_ADDRESSV
+                            rhi_->set_sampler_wrap(samp, sampler_states_[samp][1u] == 3u, sampler_states_[samp][2u] == 3u);
+                        } else if (type == 5u || type == 6u || type == 7u) { // MAG / MIN / MIPFILTER
+                            const uint32_t mag = sampler_states_[samp][5u];
+                            const uint32_t minf = sampler_states_[samp][6u];
+                            const uint32_t mipf = sampler_states_[samp][7u];
+                            const bool point_filter = (mag == 1u || minf == 1u);
+                            const bool no_mip = (mipf == 0u);
+                            rhi_->set_sampler_filter(samp, point_filter, no_mip);
+                        }
                     }
                 }
             }

@@ -602,6 +602,9 @@ void GlBackend::bind_texture(uint32_t stage, TextureHandle tex) {
     if (stage < clamp_u_.size()) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, clamp_u_[stage] ? GL_CLAMP_TO_EDGE : GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, clamp_v_[stage] ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+        const GLint flt = point_filter_[stage] ? GL_NEAREST : GL_LINEAR;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, flt);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, flt);
     }
 }
 
@@ -612,6 +615,15 @@ void GlBackend::set_sampler_wrap(uint32_t stage, bool clamp_u, bool clamp_v) {
     glActiveTexture(GL_TEXTURE0 + stage);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, clamp_u ? GL_CLAMP_TO_EDGE : GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, clamp_v ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+}
+
+void GlBackend::set_sampler_filter(uint32_t stage, bool point_filter, bool /*no_mip*/) {
+    if (stage >= point_filter_.size()) return;
+    point_filter_[stage] = point_filter;
+    glActiveTexture(GL_TEXTURE0 + stage);
+    const GLint flt = point_filter ? GL_NEAREST : GL_LINEAR;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, flt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, flt);
 }
 
 void GlBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count,

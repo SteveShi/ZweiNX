@@ -43,6 +43,11 @@ public:
     ~Win32Hle() override;
 
     void bind_imports_from_arena();
+    void set_display_resolution(uint32_t w, uint32_t h) {
+        display_w_ = w;
+        display_h_ = h;
+        d3d9_.set_display_resolution(w, h);
+    }
     void set_force_chinese_lang(bool enable) { force_chinese_lang_ = enable; }
     void set_save_dir(const std::string& dir) { save_dir_ = dir; }
     void set_max_present_frames(uint32_t max_frames) { max_present_frames_ = max_frames; }
@@ -212,6 +217,8 @@ private:
     runtime::DirectSoundMixer audio_mixer_;
     uint32_t next_mm_timer_id_ = 1;
     bool in_mm_timer_ = false;
+    uint32_t display_w_ = 1280;
+    uint32_t display_h_ = 720;
     uint32_t dispatch_depth_ = 0;
     std::vector<MmTimer> mm_timers_;
 };

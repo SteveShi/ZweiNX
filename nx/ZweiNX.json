@@ -7,7 +7,7 @@
   "program_id_range_min": "0x01005A5745492000",
   "program_id_range_max": "0x01005A5745492000",
   "version": "0x00000000",
-  "system_resource_size": "0x00000000",
+  "system_resource_size": "0x01000000",
   "main_thread_stack_size": "0x00400000",
   "main_thread_priority": 44,
   "default_cpu_id": 0,
@@ -96,6 +96,10 @@
         "svcMapTransferMemory": "0x51",
         "svcUnmapTransferMemory": "0x52"
       }
+    },
+    {
+      "type": "application_type",
+      "value": 1
     },
     {
       "type": "min_kernel_version",

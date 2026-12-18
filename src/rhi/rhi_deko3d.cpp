@@ -658,7 +658,9 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
     virtual_fb_.initialize(vfb_layout, fb_memblock_, kNumFramebuffers * fb_size);
     depth_buffer_.initialize(depth_layout, fb_memblock_, kNumFramebuffers * fb_size + vfb_size);
 
-    swapchain_ = dk::SwapchainMaker{device_, nwindowGetDefault(), swap_imgs}.create();
+    NWindow* nwin = nwindowGetDefault();
+    nwindowSetDimensions(nwin, width_, height_);
+    swapchain_ = dk::SwapchainMaker{device_, nwin, swap_imgs}.create();
 
     tex_memblock_ = dk::MemBlockMaker{device_, kTexPoolSize}
         .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
@@ -728,13 +730,15 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
         staging_cursors_[i] = 0;
     }
 
-    // Four linear samplers matching D3D9 ADDRESSU/ADDRESSV wrap vs clamp combinations.
+    // 16 samplers: bit0=clampU, bit1=clampV, bit2=pointFilter, bit3=noMip.
     auto* samp_descs = reinterpret_cast<dk::SamplerDescriptor*>(
         static_cast<uint8_t*>(desc_memblock_.getCpuAddr()) + sampler_set_offset_);
-    for (uint32_t si = 0; si < 4u; ++si) {
+    for (uint32_t si = 0; si < 16u; ++si) {
         dk::Sampler s;
-        s.setFilter(DkFilter_Linear, DkFilter_Linear, DkMipFilter_Nearest);
-        s.setLodBias(-0.5f);
+        const DkFilter flt = (si & 4u) ? DkFilter_Nearest : DkFilter_Linear;
+        const bool no_mip = (si & 8u) != 0u;
+        s.setFilter(flt, flt, no_mip ? DkMipFilter_None : DkMipFilter_Nearest);
+        s.setLodBias(no_mip ? 0.0f : -0.5f);
         s.setWrapMode((si & 1u) ? DkWrapMode_ClampToEdge : DkWrapMode_Repeat,
                       (si & 2u) ? DkWrapMode_ClampToEdge : DkWrapMode_Repeat,
                       DkWrapMode_Repeat);
@@ -1766,7 +1770,14 @@ void Deko3dBackend::bind_texture(uint32_t stage, TextureHandle tex) {
 
 void Deko3dBackend::set_sampler_wrap(uint32_t stage, bool clamp_u, bool clamp_v) {
     if (stage >= bound_samp_.size()) return;
-    bound_samp_[stage] = static_cast<uint8_t>((clamp_u ? 1u : 0u) | (clamp_v ? 2u : 0u));
+    bound_samp_[stage] = static_cast<uint8_t>((bound_samp_[stage] & ~0x3u) |
+                                              (clamp_u ? 1u : 0u) | (clamp_v ? 2u : 0u));
+}
+
+void Deko3dBackend::set_sampler_filter(uint32_t stage, bool point_filter, bool no_mip) {
+    if (stage >= bound_samp_.size()) return;
+    bound_samp_[stage] = static_cast<uint8_t>((bound_samp_[stage] & ~0xcu) |
+                                              (point_filter ? 4u : 0u) | (no_mip ? 8u : 0u));
 }
 
 void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count,
@@ -2026,6 +2037,7 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
     }
 
     std::array<DkResHandle, 4> tex_handles{};
+    const uint8_t ui_mip_mask = (layout == VertexLayout::UiSimple) ? 0x8u : 0x0u;
     for (uint32_t s = 0; s < 4u; ++s) {
         uint32_t slot = 0;
         const uint32_t th = bound_tex_[s];
@@ -2034,7 +2046,7 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
         } else if (th != 0 && th < textures_.size() && textures_[th].alive && !textures_[th].is_depth_only) {
             slot = textures_[th].desc_slot;
         }
-        tex_handles[s] = dkMakeTextureHandle(slot, bound_samp_[s]);
+        tex_handles[s] = dkMakeTextureHandle(slot, static_cast<uint32_t>(bound_samp_[s] | ui_mip_mask));
     }
     if (!cmd_tex_valid_ || tex_handles != cmd_bound_tex_) {
         cb.bindTextures(DkStage_Fragment, 0, tex_handles);
