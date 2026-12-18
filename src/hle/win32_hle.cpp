@@ -1,14 +1,20 @@
 #include "hle/win32_hle.hpp"
 
 #include "packs/packs.hpp"
+#include "runtime/codepage.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <sys/stat.h>
 #include <thread>
+#include <unordered_set>
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 
 namespace zweinx::hle {
 namespace {
@@ -38,9 +44,74 @@ void ensure_posix_dir(const std::string& path) {
     }
 }
 
-std::string basename_only(const std::string& norm_path) {
-    const size_t pos = norm_path.find_last_of('/');
-    return (pos == std::string::npos) ? norm_path : norm_path.substr(pos + 1);
+std::string parent_dir(const std::string& path) {
+    const size_t pos = path.find_last_of('/');
+    if (pos == std::string::npos) return {};
+    if (pos > 0 && path[pos - 1] == ':') return path.substr(0, pos + 1);
+    return path.substr(0, pos);
+}
+
+std::string normalize_slashes(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    bool prev_slash = false;
+    for (char ch : in) {
+        if (ch == '\\' || ch == '/') {
+            if (!prev_slash) out.push_back('/');
+            prev_slash = true;
+        } else {
+            out.push_back(ch);
+            prev_slash = false;
+        }
+    }
+    while (out.size() > 1 && out.back() == '/' && !(out.size() >= 2 && out[out.size() - 2] == ':')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+std::string resolve_save_path(const std::string& save_dir, const std::string& guest_path) {
+    const std::string base = normalize_slashes(save_dir);
+    std::string p = normalize_slashes(guest_path);
+    if (p.empty()) return base;
+
+    if (p == base || (p.size() > base.size() && p.compare(0, base.size(), base) == 0 && p[base.size()] == '/')) {
+        return p;
+    }
+
+    // Strip optional drive/device prefix (e.g., "C:/" or "sdmc:/") and leading "./" or "/".
+    const size_t colon = p.find(":/");
+    if (colon != std::string::npos) {
+        p = p.substr(colon + 2);
+    }
+    while (p.rfind("./", 0) == 0) p.erase(0, 2);
+    while (!p.empty() && p.front() == '/') p.erase(0, 1);
+
+    // Avoid duplicating a leading "save/" segment when save_dir already ends in "/save" or equals "save".
+    if ((base == "save" || (base.size() > 5 && base.compare(base.size() - 5, 5, "/save") == 0)) &&
+        p.size() >= 5 && std::tolower(static_cast<unsigned char>(p[0])) == 's' &&
+        std::tolower(static_cast<unsigned char>(p[1])) == 'a' &&
+        std::tolower(static_cast<unsigned char>(p[2])) == 'v' &&
+        std::tolower(static_cast<unsigned char>(p[3])) == 'e' && p[4] == '/') {
+        p.erase(0, 5);
+    }
+
+    // Sanitize path segments to prevent ".." traversal outside save_dir.
+    std::string rel;
+    size_t i = 0;
+    while (i < p.size()) {
+        const size_t slash = p.find('/', i);
+        const std::string seg = (slash == std::string::npos) ? p.substr(i) : p.substr(i, slash - i);
+        if (!seg.empty() && seg != "." && seg != "..") {
+            if (!rel.empty()) rel.push_back('/');
+            rel += seg;
+        }
+        if (slash == std::string::npos) break;
+        i = slash + 1;
+    }
+    if (rel.empty()) return base;
+    if (!base.empty() && base.back() == '/') return base + rel;
+    return base + "/" + rel;
 }
 
 constexpr uint32_t kPacksModuleHandle = 0x10000000u;
@@ -85,24 +156,19 @@ uint16_t ascii_ctype1(unsigned char c) {
     return f;
 }
 
+constexpr const char* kPacksExports[8] = {
+    "ExecUnpack", "ExecPack", "BMPUnpack", "BMPPack", "BMPSave", "BMPLoad", "SaveJpeg", "MMV3"
+};
+constexpr const char* kKernel32DynExports[8] = {
+    "EncodePointer", "DecodePointer", "FlsAlloc", "FlsFree", "FlsGetValue", "FlsSetValue",
+    "IsProcessorFeaturePresent", "InitializeCriticalSectionEx"
+};
+
 } // namespace
 
 Win32Hle::Win32Hle(runtime::GuestArena& arena, runtime::Vfs& vfs, D3D9Hle& d3d9)
     : arena_(arena), vfs_(vfs), d3d9_(d3d9) {
     cfg_loaded_ = vfs_.load_zwei2_def(cached_cfg_);
-    const char* packs_exports[] = {
-        "ExecUnpack", "ExecPack", "BMPUnpack", "BMPPack", "BMPSave", "BMPLoad", "SaveJpeg", "MMV3"
-    };
-    for (uint32_t i = 0; i < 8; ++i) {
-        packs_stubs_[kPacksStubBase + i * 4u] = packs_exports[i];
-    }
-    const char* k32_dyn[] = {
-        "EncodePointer", "DecodePointer", "FlsAlloc", "FlsFree", "FlsGetValue", "FlsSetValue",
-        "IsProcessorFeaturePresent", "InitializeCriticalSectionEx"
-    };
-    for (uint32_t i = 0; i < 8; ++i) {
-        kernel32_dyn_stubs_[kKernel32StubBase + i * 4u] = k32_dyn[i];
-    }
     cmdline_va_ = alloc_guest_cstr("ZWEI2PDX9.exe");
     env_a_va_ = arena_.guest_heap_alloc(16, 16);
     env_w_va_ = arena_.guest_heap_alloc(32, 16);
@@ -191,7 +257,7 @@ uint32_t Win32Hle::alloc_aux_com(AuxComKind kind, uint32_t vtable_slots) {
         for (uint32_t i = 0; i < vtable_slots; ++i) {
             const uint32_t stub = next_aux_stub_va_;
             next_aux_stub_va_ += 4u;
-            aux_stub_map_[stub] = {kind, i};
+            aux_stub_table_.emplace_back(kind, i);
             runtime::mem_w32(mem, vt_va + i * 4u, stub);
         }
         aux_vtables_[key] = vt_va;
@@ -205,27 +271,60 @@ uint32_t Win32Hle::alloc_aux_com(AuxComKind kind, uint32_t vtable_slots) {
     return obj_va;
 }
 
+Win32Hle::ImportSlot* Win32Hle::lookup_import_slot(uint32_t iat_va) {
+    for (auto& seg : iat_segs_) {
+        if (iat_va >= seg.base_va && iat_va < seg.end_va && ((iat_va - seg.base_va) & 3u) == 0u) {
+            return &seg.slots[(iat_va - seg.base_va) >> 2];
+        }
+    }
+    return nullptr;
+}
+
 void Win32Hle::bind_imports_from_arena() {
-    import_handlers_.clear();
+    iat_segs_.clear();
     import_names_.clear();
     iat_stub_to_iat_.clear();
+    bound_import_count_ = 0;
+
+    // Partition IAT addresses into contiguous flat segments (gap <= 1024 B) for O(1) zero-hash dispatch.
+    std::vector<uint32_t> sorted_vas;
+    sorted_vas.reserve(arena_.imports().size());
+    for (const auto& imp : arena_.imports()) {
+        if ((imp.iat_va & 3u) == 0u) sorted_vas.push_back(imp.iat_va);
+    }
+    std::sort(sorted_vas.begin(), sorted_vas.end());
+    sorted_vas.erase(std::unique(sorted_vas.begin(), sorted_vas.end()), sorted_vas.end());
+    for (uint32_t va : sorted_vas) {
+        if (iat_segs_.empty() || va > iat_segs_.back().end_va + 1024u) {
+            iat_segs_.push_back(IatSegment{va, va + 4u, {}});
+        } else {
+            iat_segs_.back().end_va = va + 4u;
+        }
+    }
+    for (auto& seg : iat_segs_) {
+        seg.slots.resize((seg.end_va - seg.base_va) >> 2);
+    }
 
     uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
-    uint32_t stub_idx = 0;
+    iat_stub_to_iat_.reserve(arena_.imports().size());
     for (const auto& imp : arena_.imports()) {
         const std::string fname = imp.by_ordinal ? ("#" + std::to_string(imp.ordinal)) : imp.func_name;
         const std::string key = imp.dll_name + "!" + fname;
         import_names_[imp.iat_va] = key;
 
         // Patch IAT slot in GuestArena with synthetic stub VA so `mov reg, [iat]; call reg` resolves cleanly.
-        const uint32_t stub_va = kIatStubBase + (stub_idx++) * 4u;
-        iat_stub_to_iat_[stub_va] = imp.iat_va;
+        const uint32_t stub_va = kIatStubBase + static_cast<uint32_t>(iat_stub_to_iat_.size()) * 4u;
+        iat_stub_to_iat_.push_back(imp.iat_va);
         if (arena_.in_bounds(imp.iat_va, 4)) {
             runtime::mem_w32(mem, imp.iat_va, stub_va);
         }
 
-        auto bind = [&](std::function<void(runtime::GuestCtx&)> fn) {
-            import_handlers_[imp.iat_va] = std::move(fn);
+        ImportSlot* slot = lookup_import_slot(imp.iat_va);
+        auto bind = [&](auto fn) {
+            if (slot) {
+                if (!slot->invoker) ++bound_import_count_;
+                slot->set(fn);
+            }
         };
         auto bind_const = [&](uint32_t argc, uint32_t ret) {
             bind([this, argc, ret](runtime::GuestCtx& ctx) { ret_stdcall(ctx, argc, ret); });
@@ -280,10 +379,36 @@ void Win32Hle::bind_imports_from_arena() {
         } else if (fname == "CoInitialize") {
             bind_const(1, 0);
         } else if (fname == "CoTaskMemFree") {
-            bind_const(1, 0);
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t pv = read_arg(ctx, 0);
+                if (pv) arena_.guest_heap_free(pv);
+                ret_stdcall(ctx, 1, 0);
+            });
         } else if (fname == "CoCreateInstance") {
-            // Return REGDB_E_CLASSNOTREG so DirectShow opening video skips cleanly to title screen.
-            bind_const(5, 0x80040154u);
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t rclsid = read_arg(ctx, 0);
+                const uint32_t ppv = read_arg(ctx, 4);
+                uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
+                uint32_t clsid_d1 = 0;
+                if (arena_.in_bounds(rclsid, 16)) {
+                    clsid_d1 = runtime::mem_r32(mem, rclsid);
+                }
+                if (clsid_d1 == 0x49c47ce5u) { // CLSID_AMMultiMediaStream
+                    const uint32_t va = alloc_aux_com(AuxComKind::IAMMultiMediaStream, 24);
+                    aux_objects_[va].dshow = std::make_shared<DShowSession>(&arena_);
+                    if (arena_.in_bounds(ppv, 4)) runtime::mem_w32(mem, ppv, va);
+                    ret_stdcall(ctx, 5, 0);
+                    return;
+                }
+                if (clsid_d1 == 0xe436ebb3u) { // CLSID_FilterGraph
+                    const uint32_t va = alloc_aux_com(AuxComKind::IGraphBuilder, 24);
+                    aux_objects_[va].dshow = std::make_shared<DShowSession>(&arena_);
+                    if (arena_.in_bounds(ppv, 4)) runtime::mem_w32(mem, ppv, va);
+                    ret_stdcall(ctx, 5, 0);
+                    return;
+                }
+                ret_stdcall(ctx, 5, 0x80040154u); // REGDB_E_CLASSNOTREG
+            });
         }
         // --- Timing ---
         else if (fname == "GetTickCount" || fname == "timeGetTime") {
@@ -297,10 +422,29 @@ void Win32Hle::bind_imports_from_arena() {
                 }
                 ret_stdcall(ctx, 0, t);
             });
-        } else if (fname == "timeBeginPeriod" || fname == "timeEndPeriod" || fname == "timeKillEvent") {
+        } else if (fname == "timeBeginPeriod" || fname == "timeEndPeriod") {
             bind_const(1, 0);
+        } else if (fname == "timeKillEvent") {
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t tid = read_arg(ctx, 0);
+                mm_timers_.erase(std::remove_if(mm_timers_.begin(), mm_timers_.end(),
+                                                [tid](const MmTimer& t) { return t.id == tid; }),
+                                 mm_timers_.end());
+                ret_stdcall(ctx, 1, 0);
+            });
         } else if (fname == "timeSetEvent") {
-            bind_const(5, 1);
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t delay = std::max(read_arg(ctx, 0), 16u);
+                const uint32_t fn_va = read_arg(ctx, 2);
+                const uint32_t user = read_arg(ctx, 3);
+                const uint32_t flags = read_arg(ctx, 4);
+                const uint32_t id = next_mm_timer_id_++;
+                if (fn_va != 0) {
+                    const uint32_t now = virtual_frame_clock_ ? virtual_clock_ms_ : monotonic_ms();
+                    mm_timers_.push_back(MmTimer{id, delay, fn_va, user, (flags & 1u) != 0, now});
+                }
+                ret_stdcall(ctx, 5, id);
+            });
         } else if (fname == "QueryPerformanceFrequency") {
             bind([this](runtime::GuestCtx& ctx) {
                 const uint32_t dst = read_arg(ctx, 0);
@@ -345,8 +489,12 @@ void Win32Hle::bind_imports_from_arena() {
                 if (virtual_frame_clock_) {
                     virtual_clock_ms_ += std::max(ms, 4u);
                 } else {
+#ifdef __SWITCH__
+                    if (ms > 0u) svcSleepThread(static_cast<int64_t>(std::min(ms, 2u)) * 500000LL);
+#else
                     const uint32_t clamped = std::min(ms, 4u);
                     if (clamped > 0) std::this_thread::sleep_for(std::chrono::milliseconds(clamped));
+#endif
                 }
                 ret_stdcall(ctx, 1, 0);
             });
@@ -361,10 +509,7 @@ void Win32Hle::bind_imports_from_arena() {
                 const uint32_t flags = read_arg(ctx, 1);
                 const uint32_t bytes = std::max(read_arg(ctx, 2), 1u);
                 const uint32_t va = arena_.guest_heap_alloc(bytes, 16);
-                if (va) {
-                    heap_sizes_[va] = bytes;
-                    if (flags & 0x08u) std::memset(arena_.ptr(va), 0, bytes);
-                }
+                if (va && (flags & 0x08u)) std::memset(arena_.ptr(va), 0, bytes);
                 ret_stdcall(ctx, 3, va);
             });
         } else if (fname == "HeapReAlloc") {
@@ -375,22 +520,25 @@ void Win32Hle::bind_imports_from_arena() {
                 const uint32_t new_va = arena_.guest_heap_alloc(bytes, 16);
                 if (new_va) {
                     if (flags & 0x08u) std::memset(arena_.ptr(new_va), 0, bytes);
-                    auto it = heap_sizes_.find(old_va);
-                    if (it != heap_sizes_.end() && arena_.in_bounds(old_va, it->second)) {
-                        std::memcpy(arena_.ptr(new_va), arena_.ptr(old_va), std::min(it->second, bytes));
+                    const uint32_t old_sz = old_va ? arena_.guest_heap_size(old_va) : UINT32_MAX;
+                    if (old_sz != UINT32_MAX && arena_.in_bounds(old_va, old_sz)) {
+                        std::memcpy(arena_.ptr(new_va), arena_.ptr(old_va), std::min(old_sz, bytes));
                     }
-                    heap_sizes_[new_va] = bytes;
+                    if (old_va) arena_.guest_heap_free(old_va);
                 }
                 ret_stdcall(ctx, 4, new_va);
             });
         } else if (fname == "HeapSize") {
             bind([this](runtime::GuestCtx& ctx) {
                 const uint32_t va = read_arg(ctx, 2);
-                auto it = heap_sizes_.find(va);
-                ret_stdcall(ctx, 3, it != heap_sizes_.end() ? it->second : 0xffffffffu);
+                ret_stdcall(ctx, 3, va ? arena_.guest_heap_size(va) : 0xffffffffu);
             });
         } else if (fname == "HeapFree") {
-            bind_const(3, 1);
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t va = read_arg(ctx, 2);
+                if (va) arena_.guest_heap_free(va);
+                ret_stdcall(ctx, 3, 1);
+            });
         } else if (fname == "LocalAlloc") {
             bind([this](runtime::GuestCtx& ctx) {
                 const uint32_t flags = read_arg(ctx, 0);
@@ -398,6 +546,12 @@ void Win32Hle::bind_imports_from_arena() {
                 const uint32_t va = arena_.guest_heap_alloc(bytes, 16);
                 if (va && (flags & 0x40u)) std::memset(arena_.ptr(va), 0, bytes);
                 ret_stdcall(ctx, 2, va);
+            });
+        } else if (fname == "LocalFree") {
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t va = read_arg(ctx, 0);
+                if (va) arena_.guest_heap_free(va);
+                ret_stdcall(ctx, 1, 0);
             });
         } else if (fname == "VirtualAlloc") {
             bind([this](runtime::GuestCtx& ctx) {
@@ -407,7 +561,12 @@ void Win32Hle::bind_imports_from_arena() {
                 ret_stdcall(ctx, 4, va);
             });
         } else if (fname == "VirtualFree") {
-            bind_const(3, 1);
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t va = read_arg(ctx, 0);
+                const uint32_t free_type = read_arg(ctx, 2);
+                if (va && (free_type & 0x8000u)) arena_.guest_heap_free(va);
+                ret_stdcall(ctx, 3, 1);
+            });
         }
         // --- Process / CRT Startup / Sync ---
         else if (fname == "ExitProcess") {
@@ -561,13 +720,28 @@ void Win32Hle::bind_imports_from_arena() {
         } else if (fname == "SetLastError") {
             bind([this](runtime::GuestCtx& ctx) { last_error_ = read_arg(ctx, 0); ret_stdcall(ctx, 1, 0); });
         } else if (fname == "TlsAlloc") {
-            bind([this](runtime::GuestCtx& ctx) { ret_stdcall(ctx, 0, next_tls_slot_++); });
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t slot = next_tls_slot_++;
+                if (slot < tls_values_.size()) tls_values_[slot] = 0;
+                ret_stdcall(ctx, 0, slot);
+            });
         } else if (fname == "TlsGetValue") {
-            bind([this](runtime::GuestCtx& ctx) { ret_stdcall(ctx, 1, tls_values_[read_arg(ctx, 0)]); });
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t slot = read_arg(ctx, 0);
+                ret_stdcall(ctx, 1, slot < tls_values_.size() ? tls_values_[slot] : 0u);
+            });
         } else if (fname == "TlsSetValue") {
-            bind([this](runtime::GuestCtx& ctx) { tls_values_[read_arg(ctx, 0)] = read_arg(ctx, 1); ret_stdcall(ctx, 2, 1); });
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t slot = read_arg(ctx, 0);
+                if (slot < tls_values_.size()) tls_values_[slot] = read_arg(ctx, 1);
+                ret_stdcall(ctx, 2, 1);
+            });
         } else if (fname == "TlsFree") {
-            bind([this](runtime::GuestCtx& ctx) { tls_values_.erase(read_arg(ctx, 0)); ret_stdcall(ctx, 1, 1); });
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t slot = read_arg(ctx, 0);
+                if (slot < tls_values_.size()) tls_values_[slot] = 0;
+                ret_stdcall(ctx, 1, 1);
+            });
         }
         // --- DLL Loading ---
         else if (fname == "LoadLibraryA") {
@@ -583,12 +757,12 @@ void Win32Hle::bind_imports_from_arena() {
                 const std::string proc = read_guest_str(read_arg(ctx, 1));
                 uint32_t addr = 0;
                 if (mod == kPacksModuleHandle) {
-                    for (const auto& [va, name] : packs_stubs_) {
-                        if (name == proc) { addr = va; break; }
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        if (proc == kPacksExports[i]) { addr = kPacksStubBase + i * 4u; break; }
                     }
                 } else if (mod == kKernel32ModuleHandle) {
-                    for (const auto& [va, name] : kernel32_dyn_stubs_) {
-                        if (name == proc) { addr = va; break; }
+                    for (uint32_t i = 0; i < 8u; ++i) {
+                        if (proc == kKernel32DynExports[i]) { addr = kKernel32StubBase + i * 4u; break; }
                     }
                 }
                 ret_stdcall(ctx, 2, addr);
@@ -617,8 +791,34 @@ void Win32Hle::bind_imports_from_arena() {
                 if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(arena_.ptr(runtime::GuestArena::kArenaBase), out_va, cnt);
                 ret_stdcall(ctx, 5, 1);
             });
-        } else if (fname == "FlushFileBuffers" || fname == "SetEndOfFile") {
-            bind_const(1, 1);
+        } else if (fname == "FlushFileBuffers") {
+            bind([this](runtime::GuestCtx& ctx) {
+                auto it = open_files_.find(read_arg(ctx, 0));
+                if (it != open_files_.end() && it->second.fp) {
+                    std::fflush(it->second.fp);
+                }
+                ret_stdcall(ctx, 1, 1);
+            });
+        } else if (fname == "SetEndOfFile") {
+            bind([this](runtime::GuestCtx& ctx) {
+                auto it = open_files_.find(read_arg(ctx, 0));
+                if (it == open_files_.end() || !it->second.fp || !it->second.writable) {
+                    ret_stdcall(ctx, 1, 0);
+                    return;
+                }
+                std::fflush(it->second.fp);
+                const long pos = std::ftell(it->second.fp);
+                std::error_code ec;
+                if (pos >= 0 && !it->second.host_path.empty()) {
+                    std::filesystem::resize_file(it->second.host_path, static_cast<uintmax_t>(pos), ec);
+                    if (!ec) {
+                        it->second.size = static_cast<size_t>(pos);
+                        ret_stdcall(ctx, 1, 1);
+                        return;
+                    }
+                }
+                ret_stdcall(ctx, 1, 0);
+            });
         } else if (fname == "GetPrivateProfileIntA") {
             bind([this](runtime::GuestCtx& ctx) {
                 const std::string key = read_guest_str(read_arg(ctx, 1));
@@ -630,6 +830,10 @@ void Win32Hle::bind_imports_from_arena() {
                 else if (key == "GAMEFPS") res = 60;
                 else if (key == "HDFONTS") res = 1;
                 else if (key == "HDASSETS") res = 1;
+                else if (key == "DOF" || key == "BLUR") res = 0;
+#ifdef __SWITCH__
+                else if (key == "SHADOW") res = 1;
+#endif
                 else if (cfg_loaded_) {
                     auto it = cached_cfg_.raw_values.find(key);
                     if (it != cached_cfg_.raw_values.end()) res = static_cast<uint32_t>(it->second);
@@ -641,33 +845,90 @@ void Win32Hle::bind_imports_from_arena() {
         } else if (fname == "GetFileAttributesA") {
             bind([this](runtime::GuestCtx& ctx) {
                 const std::string p = read_guest_str(read_arg(ctx, 0));
-                if (vfs_.resolve(p).has_value()) {
-                    ret_stdcall(ctx, 1, 0x80u);
-                } else {
-                    last_error_ = 2; // ERROR_FILE_NOT_FOUND
-                    ret_stdcall(ctx, 1, 0xffffffffu);
+                struct stat st{};
+                const std::string sp = resolve_save_path(save_dir_, p);
+                if (!sp.empty() && ::stat(sp.c_str(), &st) == 0) {
+                    ret_stdcall(ctx, 1, S_ISDIR(st.st_mode) ? 0x10u : 0x20u);
+                    return;
                 }
+                if (const auto resolved = vfs_.resolve(p)) {
+                    if (::stat(resolved->c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                        ret_stdcall(ctx, 1, 0x10u);
+                    } else {
+                        ret_stdcall(ctx, 1, 0x80u);
+                    }
+                    return;
+                }
+                last_error_ = 2; // ERROR_FILE_NOT_FOUND
+                ret_stdcall(ctx, 1, 0xffffffffu);
             });
         } else if (fname == "CreateDirectoryA") {
             bind([this](runtime::GuestCtx& ctx) {
-                ensure_posix_dir(save_dir_);
-                ret_stdcall(ctx, 2, 1);
+                const std::string p = read_guest_str(read_arg(ctx, 0));
+                const std::string target = resolve_save_path(save_dir_, p);
+                ensure_posix_dir(target);
+                struct stat st{};
+                if (::stat(target.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                    ret_stdcall(ctx, 2, 1);
+                } else {
+                    last_error_ = 3; // ERROR_PATH_NOT_FOUND
+                    ret_stdcall(ctx, 2, 0);
+                }
             });
         } else if (fname == "CreateFileA") {
             bind([this](runtime::GuestCtx& ctx) {
                 const std::string guest_path = read_guest_str(read_arg(ctx, 0));
                 const uint32_t access = read_arg(ctx, 1);
-                const bool want_write = (access & 0x40000000u) != 0;
+                const uint32_t disposition = read_arg(ctx, 4);
+                const bool want_write = (access & 0x50000000u) != 0; // GENERIC_WRITE | GENERIC_ALL
+                const std::string save_full = resolve_save_path(save_dir_, guest_path);
+                struct stat st{};
+                const bool save_exists = !save_full.empty() && ::stat(save_full.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+
                 std::FILE* fp = nullptr;
+                std::string opened_path;
                 if (want_write) {
-                    ensure_posix_dir(save_dir_);
-                    const std::string fname_only = basename_only(runtime::Vfs::normalize_key(guest_path));
-                    const std::string full = (!save_dir_.empty() && save_dir_.back() == '/')
-                                                 ? (save_dir_ + fname_only)
-                                                 : (save_dir_ + "/" + fname_only);
-                    fp = std::fopen(full.c_str(), "wb+");
-                } else if (const auto resolved = vfs_.resolve(guest_path)) {
-                    fp = std::fopen(resolved->c_str(), "rb");
+                    opened_path = save_full;
+                    const std::string pdir = parent_dir(save_full);
+                    if (!pdir.empty()) ensure_posix_dir(pdir);
+                    if (disposition == 1u) { // CREATE_NEW
+                        if (save_exists) {
+                            last_error_ = 80; // ERROR_FILE_EXISTS
+                            ret_stdcall(ctx, 7, 0xffffffffu);
+                            return;
+                        }
+                        fp = std::fopen(save_full.c_str(), "wb+");
+                    } else if (disposition == 2u) { // CREATE_ALWAYS
+                        last_error_ = save_exists ? 183u : 0u;
+                        fp = std::fopen(save_full.c_str(), "wb+");
+                    } else if (disposition == 3u) { // OPEN_EXISTING
+                        if (!save_exists) {
+                            last_error_ = 2;
+                            ret_stdcall(ctx, 7, 0xffffffffu);
+                            return;
+                        }
+                        fp = std::fopen(save_full.c_str(), "rb+");
+                    } else if (disposition == 4u) { // OPEN_ALWAYS
+                        last_error_ = save_exists ? 183u : 0u;
+                        fp = std::fopen(save_full.c_str(), save_exists ? "rb+" : "wb+");
+                    } else if (disposition == 5u) { // TRUNCATE_EXISTING
+                        if (!save_exists) {
+                            last_error_ = 2;
+                            ret_stdcall(ctx, 7, 0xffffffffu);
+                            return;
+                        }
+                        fp = std::fopen(save_full.c_str(), "wb+");
+                    } else {
+                        fp = std::fopen(save_full.c_str(), save_exists ? "rb+" : "wb+");
+                    }
+                } else {
+                    if (save_exists) {
+                        opened_path = save_full;
+                        fp = std::fopen(save_full.c_str(), "rb");
+                    } else if (const auto resolved = vfs_.resolve(guest_path)) {
+                        opened_path = *resolved;
+                        fp = std::fopen(resolved->c_str(), "rb");
+                    }
                 }
                 if (!fp) {
                     last_error_ = 2;
@@ -675,16 +936,25 @@ void Win32Hle::bind_imports_from_arena() {
                     return;
                 }
                 std::fseek(fp, 0, SEEK_END);
-                const auto sz = static_cast<size_t>(std::ftell(fp));
+                const auto sz = static_cast<size_t>(std::max<long>(std::ftell(fp), 0L));
                 std::fseek(fp, 0, SEEK_SET);
                 const uint32_t handle = next_file_handle_++;
-                open_files_[handle] = OpenFileHandle{fp, sz, want_write};
+                open_files_[handle] = OpenFileHandle{fp, sz, want_write, std::move(opened_path)};
                 ret_stdcall(ctx, 7, handle);
             });
         } else if (fname == "GetFileSize") {
             bind([this](runtime::GuestCtx& ctx) {
-                auto it = open_files_.find(read_arg(ctx, 0));
-                ret_stdcall(ctx, 2, it != open_files_.end() ? static_cast<uint32_t>(it->second.size) : 0xffffffffu);
+                const uint32_t h = read_arg(ctx, 0);
+                const uint32_t hi_va = read_arg(ctx, 1);
+                auto it = open_files_.find(h);
+                if (it == open_files_.end()) {
+                    ret_stdcall(ctx, 2, 0xffffffffu);
+                    return;
+                }
+                if (hi_va != 0 && arena_.in_bounds(hi_va, 4)) {
+                    runtime::mem_w32(arena_.ptr(runtime::GuestArena::kArenaBase), hi_va, 0u);
+                }
+                ret_stdcall(ctx, 2, static_cast<uint32_t>(it->second.size));
             });
         } else if (fname == "ReadFile") {
             bind([this](runtime::GuestCtx& ctx) {
@@ -714,6 +984,10 @@ void Win32Hle::bind_imports_from_arena() {
                     auto it = open_files_.find(h);
                     if (it != open_files_.end() && it->second.writable && arena_.in_bounds(buf_va, to_write)) {
                         written = static_cast<uint32_t>(std::fwrite(arena_.ptr(buf_va), 1, to_write, it->second.fp));
+                        const long pos = std::ftell(it->second.fp);
+                        if (pos >= 0 && static_cast<size_t>(pos) > it->second.size) {
+                            it->second.size = static_cast<size_t>(pos);
+                        }
                     }
                 }
                 if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(arena_.ptr(runtime::GuestArena::kArenaBase), out_va, written);
@@ -766,39 +1040,68 @@ void Win32Hle::bind_imports_from_arena() {
             });
         } else if (fname == "MultiByteToWideChar") {
             bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t cp = read_arg(ctx, 0);
                 const uint32_t src_va = read_arg(ctx, 2);
                 int32_t src_len = static_cast<int32_t>(read_arg(ctx, 3));
                 const uint32_t dst_va = read_arg(ctx, 4);
                 const int32_t dst_cap = static_cast<int32_t>(read_arg(ctx, 5));
-                if (src_len < 0) src_len = static_cast<int32_t>(read_guest_str(src_va).size()) + 1;
-                if (dst_cap > 0 && arena_.in_bounds(dst_va, static_cast<size_t>(dst_cap) * 2u)) {
-                    uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
-                    const int32_t n = std::min(src_len, dst_cap);
-                    for (int32_t i = 0; i < n; ++i) {
-                        runtime::mem_w16(mem, dst_va + static_cast<uint32_t>(i) * 2u, runtime::mem_r8(mem, src_va + static_cast<uint32_t>(i)));
-                    }
-                    ret_stdcall(ctx, 6, static_cast<uint32_t>(n));
+                const uint32_t def_cp = force_chinese_lang_ ? 936u : 932u;
+                std::vector<uint16_t> wout;
+                if (src_len < 0) {
+                    const std::string s = read_guest_str(src_va);
+                    wout = runtime::mb_to_utf16(cp, reinterpret_cast<const uint8_t*>(s.data()), s.size(), def_cp);
+                    wout.push_back(0u);
+                } else if (src_len > 0 && arena_.in_bounds(src_va, static_cast<size_t>(src_len))) {
+                    wout = runtime::mb_to_utf16(cp, arena_.ptr(src_va), static_cast<size_t>(src_len), def_cp);
+                }
+                const uint32_t needed = static_cast<uint32_t>(wout.size());
+                if (dst_cap == 0) {
+                    ret_stdcall(ctx, 6, needed);
+                } else if (dst_cap > 0 && arena_.in_bounds(dst_va, static_cast<size_t>(dst_cap) * 2u)) {
+                    const uint32_t n = std::min(needed, static_cast<uint32_t>(dst_cap));
+                    if (n > 0) std::memcpy(arena_.ptr(dst_va), wout.data(), static_cast<size_t>(n) * 2u);
+                    ret_stdcall(ctx, 6, n);
                 } else {
-                    ret_stdcall(ctx, 6, static_cast<uint32_t>(src_len));
+                    ret_stdcall(ctx, 6, 0);
                 }
             });
         } else if (fname == "WideCharToMultiByte") {
             bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t cp = read_arg(ctx, 0);
                 const uint32_t src_va = read_arg(ctx, 2);
                 int32_t src_len = static_cast<int32_t>(read_arg(ctx, 3));
                 const uint32_t dst_va = read_arg(ctx, 4);
                 const int32_t dst_cap = static_cast<int32_t>(read_arg(ctx, 5));
-                if (src_len < 0) src_len = static_cast<int32_t>(read_guest_wstr(src_va).size()) + 1;
-                if (dst_cap > 0 && arena_.in_bounds(dst_va, static_cast<size_t>(dst_cap))) {
-                    uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
-                    const int32_t n = std::min(src_len, dst_cap);
-                    for (int32_t i = 0; i < n; ++i) {
-                        const uint16_t wc = runtime::mem_r16(mem, src_va + static_cast<uint32_t>(i) * 2u);
-                        runtime::mem_w8(mem, dst_va + static_cast<uint32_t>(i), static_cast<uint8_t>(wc & 0xffu));
-                    }
-                    ret_stdcall(ctx, 8, static_cast<uint32_t>(n));
+                const uint32_t def_ch_va = read_arg(ctx, 6);
+                const uint32_t used_def_va = read_arg(ctx, 7);
+                const uint32_t def_cp = force_chinese_lang_ ? 936u : 932u;
+                char def_ch = '?';
+                if (def_ch_va && arena_.in_bounds(def_ch_va, 1)) {
+                    const char c = static_cast<char>(*arena_.ptr(def_ch_va));
+                    if (c != '\0') def_ch = c;
+                }
+                bool used_default = false;
+                std::string mout;
+                if (src_len < 0) {
+                    const std::u16string ws = read_guest_wstr(src_va);
+                    mout = runtime::utf16_to_mb(cp, reinterpret_cast<const uint16_t*>(ws.data()), ws.size(), def_cp, def_ch, &used_default);
+                    mout.push_back('\0');
+                } else if (src_len > 0 && arena_.in_bounds(src_va, static_cast<size_t>(src_len) * 2u)) {
+                    mout = runtime::utf16_to_mb(cp, reinterpret_cast<const uint16_t*>(arena_.ptr(src_va)),
+                                                static_cast<size_t>(src_len), def_cp, def_ch, &used_default);
+                }
+                if (used_def_va && arena_.in_bounds(used_def_va, 4)) {
+                    runtime::mem_w32(arena_.ptr(runtime::GuestArena::kArenaBase), used_def_va, used_default ? 1u : 0u);
+                }
+                const uint32_t needed = static_cast<uint32_t>(mout.size());
+                if (dst_cap == 0) {
+                    ret_stdcall(ctx, 8, needed);
+                } else if (dst_cap > 0 && arena_.in_bounds(dst_va, static_cast<size_t>(dst_cap))) {
+                    const uint32_t n = std::min(needed, static_cast<uint32_t>(dst_cap));
+                    if (n > 0) std::memcpy(arena_.ptr(dst_va), mout.data(), n);
+                    ret_stdcall(ctx, 8, n);
                 } else {
-                    ret_stdcall(ctx, 8, static_cast<uint32_t>(src_len));
+                    ret_stdcall(ctx, 8, 0);
                 }
             });
         } else if (fname == "GetStringTypeA") {
@@ -896,8 +1199,14 @@ void Win32Hle::bind_imports_from_arena() {
                 ret_stdcall(ctx, 1, 1);
             });
         } else if (fname == "UnregisterClassW" || fname == "SetWindowTextW" ||
-                   fname == "ClientToScreen" || fname == "ReleaseDC" || fname == "ValidateRect" || fname == "SetCursorPos") {
+                   fname == "ClientToScreen" || fname == "ReleaseDC" || fname == "ValidateRect") {
             bind_const(2, 1);
+        } else if (fname == "SetCursorPos") {
+            bind([this](runtime::GuestCtx& ctx) {
+                cursor_x_ = static_cast<int32_t>(read_arg(ctx, 0));
+                cursor_y_ = static_cast<int32_t>(read_arg(ctx, 1));
+                ret_stdcall(ctx, 2, 1);
+            });
         } else if (fname == "ShowWindow") {
             bind([this](runtime::GuestCtx& ctx) {
                 const uint32_t hwnd = read_arg(ctx, 0);
@@ -961,19 +1270,20 @@ void Win32Hle::bind_imports_from_arena() {
                 const uint32_t pt_va = read_arg(ctx, 0);
                 if (arena_.in_bounds(pt_va, 8)) {
                     uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
-                    runtime::mem_w32(mem, pt_va + 0, 640);
-                    runtime::mem_w32(mem, pt_va + 4, 360);
+                    runtime::mem_w32(mem, pt_va + 0, static_cast<uint32_t>(cursor_x_));
+                    runtime::mem_w32(mem, pt_va + 4, static_cast<uint32_t>(cursor_y_));
                 }
                 ret_stdcall(ctx, 1, 1);
             });
         } else if (fname == "GetKeyState" || fname == "GetAsyncKeyState") {
             bind([this](runtime::GuestCtx& ctx) {
                 const uint32_t vk = read_arg(ctx, 0) & 0xffu;
-                ret_stdcall(ctx, 1, input_.key_down[vk] ? 0x8000u : 0u);
+                ret_stdcall(ctx, 1, input_.vk_down[vk] ? 0x8000u : 0u);
             });
         } else if (fname == "PeekMessageA") {
             bind([this](runtime::GuestCtx& ctx) {
                 if (input_poll_cb_) input_poll_cb_(input_);
+                pump_mm_timers();
                 const uint32_t filter_min = read_arg(ctx, 2);
                 const uint32_t filter_max = read_arg(ctx, 3);
                 const bool allows_quit = (filter_min == 0 && filter_max == 0) ||
@@ -1077,8 +1387,55 @@ void Win32Hle::bind_imports_from_arena() {
                 if (arena_.in_bounds(dst, cb)) std::memset(arena_.ptr(dst), 0, cb);
                 ret_stdcall(ctx, 3, cb);
             });
-        } else if (fname == "joyGetPos" || fname == "joyGetPosEx") {
-            bind_const(2, 165u); // JOYERR_UNPLUGGED (prefer DirectInput8 path)
+        } else if (fname == "joyGetPos") {
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t joy_id = read_arg(ctx, 0);
+                const uint32_t pji = read_arg(ctx, 1);
+                if (joy_id != 0) {
+                    ret_stdcall(ctx, 2, 165u); // JOYERR_UNPLUGGED
+                    return;
+                }
+                if (arena_.in_bounds(pji, 16)) {
+                    uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
+                    const uint32_t x = static_cast<uint32_t>(std::clamp(static_cast<int>(32767.0f + input_.stick_x * 32767.0f), 0, 65535));
+                    const uint32_t y = static_cast<uint32_t>(std::clamp(static_cast<int>(32767.0f + input_.stick_y * 32767.0f), 0, 65535));
+                    runtime::mem_w32(mem, pji + 0, x);
+                    runtime::mem_w32(mem, pji + 4, y);
+                    runtime::mem_w32(mem, pji + 8, 32767u);
+                    runtime::mem_w32(mem, pji + 12, input_.buttons);
+                }
+                ret_stdcall(ctx, 2, 0u);
+            });
+        } else if (fname == "joyGetPosEx") {
+            bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t joy_id = read_arg(ctx, 0);
+                const uint32_t pji = read_arg(ctx, 1);
+                if (joy_id != 0) {
+                    ret_stdcall(ctx, 2, 165u); // JOYERR_UNPLUGGED
+                    return;
+                }
+                if (arena_.in_bounds(pji, 52)) {
+                    uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
+                    // Bind Zwei II's two unconfigured camera-rotation pad slots (cfgPad[0], cfgPad[4])
+                    // to btn8/btn9 so right-stick rotation does not alias keyboard 'X'/'Z'.
+                    if (runtime::mem_r32(mem, 0x02d7ab40u) == 0u) runtime::mem_w32(mem, 0x02d7ab40u, 17u);
+                    if (runtime::mem_r32(mem, 0x02d7ab50u) == 0u) runtime::mem_w32(mem, 0x02d7ab50u, 18u);
+                    const uint32_t x = static_cast<uint32_t>(std::clamp(static_cast<int>(32767.0f + input_.stick_x * 32767.0f), 0, 65535));
+                    const uint32_t y = static_cast<uint32_t>(std::clamp(static_cast<int>(32767.0f + input_.stick_y * 32767.0f), 0, 65535));
+                    runtime::mem_w32(mem, pji + 8, x);
+                    runtime::mem_w32(mem, pji + 12, y);
+                    runtime::mem_w32(mem, pji + 16, 32767u);
+                    runtime::mem_w32(mem, pji + 20, 32767u);
+                    runtime::mem_w32(mem, pji + 24, 32767u);
+                    runtime::mem_w32(mem, pji + 28, 32767u);
+                    runtime::mem_w32(mem, pji + 32, input_.buttons);
+                    uint32_t cnt = 0;
+                    for (uint32_t b = 0; b < 32; ++b) if (input_.buttons & (1u << b)) ++cnt;
+                    runtime::mem_w32(mem, pji + 36, cnt);
+                    runtime::mem_w32(mem, pji + 40, input_.pov);
+                }
+                ret_stdcall(ctx, 2, 0u);
+            });
         }
     }
 }
@@ -1101,9 +1458,8 @@ void Win32Hle::dispatch_import(runtime::GuestCtx& ctx, uint32_t iat_va) {
                         read_arg(ctx, 0), read_arg(ctx, 1), read_arg(ctx, 2), read_arg(ctx, 3));
         }
     }
-    auto it = import_handlers_.find(iat_va);
-    if (it != import_handlers_.end()) {
-        it->second(ctx);
+    if (ImportSlot* slot = lookup_import_slot(iat_va); slot && slot->invoker) {
+        slot->invoker(slot->storage, ctx);
         return;
     }
     auto nit = import_names_.find(iat_va);
@@ -1112,29 +1468,30 @@ void Win32Hle::dispatch_import(runtime::GuestCtx& ctx, uint32_t iat_va) {
 }
 
 bool Win32Hle::dispatch_packs_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
-    auto it = packs_stubs_.find(stub_va);
-    if (it == packs_stubs_.end()) return false;
-    const std::string& name = it->second;
+    if (stub_va < kPacksStubBase || stub_va >= kPacksStubBase + 8u * 4u || ((stub_va - kPacksStubBase) & 3u) != 0u) {
+        return false;
+    }
+    const uint32_t idx = (stub_va - kPacksStubBase) >> 2;
     uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
 
-    if (name == "ExecUnpack") {
+    if (idx == 0u) { // ExecUnpack
         // cdecl: uint32_t ExecUnpack(void* src, void* dst, uint32_t src_size)
         const uint32_t src_va = read_arg(ctx, 0);
         const uint32_t dst_va = read_arg(ctx, 1);
         const uint32_t src_sz = read_arg(ctx, 2);
-        std::vector<uint8_t> out;
         uint32_t res = 0;
-        if (arena_.in_bounds(src_va, src_sz)) {
-            res = packs::exec_unpack(arena_.ptr(src_va), src_sz, out);
-            if (res > 0 && arena_.in_bounds(dst_va, res)) {
-                std::memcpy(arena_.ptr(dst_va), out.data(), res);
+        if (src_sz >= 10u && arena_.in_bounds(src_va, src_sz)) {
+            const uint8_t* src_ptr = arena_.ptr(src_va);
+            const uint32_t expected = runtime::mem_r32(mem, src_va);
+            if (expected > 0u && expected <= 0x3ee100u && arena_.in_bounds(dst_va, expected)) {
+                res = packs::exec_unpack_into(src_ptr, src_sz, arena_.ptr(dst_va), expected);
             }
         }
         (void)runtime::pop32(&ctx, mem);
         ctx.eax = res;
         return true;
     }
-    if (name == "BMPLoad") {
+    if (idx == 5u) { // BMPLoad
         // cdecl: int BMPLoad(const char* path, void* dst_rgb, void* dst_alpha, int mode)
         const std::string gpath = read_guest_str(read_arg(ctx, 0));
         const uint32_t rgb_va = read_arg(ctx, 1);
@@ -1144,13 +1501,8 @@ bool Win32Hle::dispatch_packs_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
             packs::ItiImage img;
             if (packs::bmp_load_iti(*resolved, img, false) || packs::bmp_load_iti(*resolved, img, true)) {
                 if (rgb_va && arena_.in_bounds(rgb_va, img.rgb.size())) {
-                    // Packs.dll outputs 24-bit BGR rows (Windows DIB convention).
-                    uint8_t* dst = arena_.ptr(rgb_va);
-                    for (size_t i = 0; i + 2 < img.rgb.size(); i += 3) {
-                        dst[i + 0] = img.rgb[i + 2];
-                        dst[i + 1] = img.rgb[i + 1];
-                        dst[i + 2] = img.rgb[i + 0];
-                    }
+                    // Packs.dll BMPLoad reads libjpeg JCS_RGB / raw tail directly without swapping R and B.
+                    std::memcpy(arena_.ptr(rgb_va), img.rgb.data(), img.rgb.size());
                 }
                 if (alpha_va && img.has_alpha && arena_.in_bounds(alpha_va, img.alpha_rgb.size())) {
                     std::memcpy(arena_.ptr(alpha_va), img.alpha_rgb.data(), img.alpha_rgb.size());
@@ -1162,19 +1514,59 @@ bool Win32Hle::dispatch_packs_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
         ctx.eax = ok;
         return true;
     }
-    if (trace_imports_) {
-        std::printf("[Packs] %s(a0=0x%X a1=0x%X a2=0x%X a3=0x%X)\n",
-                    name.c_str(), read_arg(ctx, 0), read_arg(ctx, 1), read_arg(ctx, 2), read_arg(ctx, 3));
+    static uint8_t warned_packs_mask = 0;
+    const char* name = kPacksExports[idx];
+    if (trace_imports_ || ((warned_packs_mask & (1u << idx)) == 0u)) {
+        warned_packs_mask |= static_cast<uint8_t>(1u << idx);
+        std::printf("[Packs WARN] Unhandled %s(a0=0x%X a1=0x%X a2=0x%X a3=0x%X)\n",
+                    name, read_arg(ctx, 0), read_arg(ctx, 1), read_arg(ctx, 2), read_arg(ctx, 3));
     }
     (void)runtime::pop32(&ctx, mem);
     ctx.eax = 0;
     return true;
 }
 
+namespace {
+uint32_t aux_com_arg_count(uint8_t kind, uint32_t slot) {
+    static constexpr uint8_t kDI8[11] = {3,1,1, 4,5,2,3,3,4,6,5};
+    static constexpr uint8_t kDIDev8[32] = {
+        3,1,1, 2,4,3,3,1,1,3,5, 2,2,3,4,2,3,4,5,4,3, 2,2,4,2,1,5,5,5,4,4,2
+    };
+    static constexpr uint8_t kDS[12] = {3,1,1, 4,2,3,3,1,2,2,2,2};
+    static constexpr uint8_t kDSB[21] = {3,1,1, 2,3,4,2,2,2,2,2, 8,4,2,2,3,2,2,1,5,1};
+    static constexpr uint8_t kMalloc[9] = {3,1,1, 2,3,2,2,2,1};
+    static constexpr uint8_t kAMMMS[18] = {3,1,1, 2,3,3,2,2,2,2,1, 1,4,2,4,5,3,3};
+    static constexpr uint8_t kGraph[19] = {3,1,1, 3,2,2,3,4,2,2,3, 3,2,3,4,2,2,2,2};
+    static constexpr uint8_t kMS[9] = {3,1,1, 2,3,4,3,4,2};
+    static constexpr uint8_t kDDMS[15] = {3,1,1, 2,3,4,3,4,2, 5,5,2,2,5,2};
+    static constexpr uint8_t kDD[23] = {3,1,1, 1,5,3,4,3,5,5,4, 2,2,2,3,2,2,1,1,2,3,4,1};
+    static constexpr uint8_t kDDSurf[36] = {
+        3,1,1, 2,2,6,2,6,3,2, 3,2,2,2,2,2,2,2,2,2, 2,2,2,2,1,5,2,1,2,2, 2,2,2,2,4,3
+    };
+    static constexpr uint8_t kSample[9] = {3,1,1, 2,4,2,5,3,4};
+    switch (kind) {
+        case 1: return slot < 11u ? kDI8[slot] : 1u;
+        case 2: return slot < 32u ? kDIDev8[slot] : 1u;
+        case 3: return slot < 12u ? kDS[slot] : 1u;
+        case 4: return slot < 21u ? kDSB[slot] : 1u;
+        case 5: return slot < 9u ? kMalloc[slot] : 1u;
+        case 7: return slot < 18u ? kAMMMS[slot] : 1u;
+        case 8: return slot < 19u ? kGraph[slot] : 1u;
+        case 9: return slot < 9u ? kMS[slot] : 1u;
+        case 10: return slot < 15u ? kDDMS[slot] : 1u;
+        case 11: return slot < 23u ? kDD[slot] : 1u;
+        case 12: return slot < 36u ? kDDSurf[slot] : 1u;
+        case 13: return slot < 9u ? kSample[slot] : 1u;
+        default: return 1u;
+    }
+}
+} // namespace
+
 bool Win32Hle::dispatch_aux_com_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
-    auto sit = aux_stub_map_.find(stub_va);
-    if (sit == aux_stub_map_.end()) return false;
-    const auto [kind, slot] = sit->second;
+    if (stub_va < kAuxComStubBase || ((stub_va - kAuxComStubBase) & 3u) != 0u) return false;
+    const uint32_t sidx = (stub_va - kAuxComStubBase) >> 2;
+    if (sidx >= aux_stub_table_.size()) return false;
+    const auto [kind, slot] = aux_stub_table_[sidx];
     if (kind == AuxComKind::IGalaxy) {
         // IGalaxy methods use MSVC __thiscall (ECX=this, stack holds explicit args only).
         switch (slot) {
@@ -1183,17 +1575,26 @@ bool Win32Hle::dispatch_aux_com_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
             default: ret_stdcall(ctx, 0, 0); return true;
         }
     }
+    const uint32_t def_argc = aux_com_arg_count(static_cast<uint8_t>(kind), slot);
     const uint32_t this_va = read_arg(ctx, 0);
     auto oit = aux_objects_.find(this_va);
     if (oit == aux_objects_.end()) {
-        ret_stdcall(ctx, 1, 0);
+        ret_stdcall(ctx, def_argc, 0x80004005u);
         return true;
     }
     uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
 
     if (kind == AuxComKind::IDirectInput8) {
         switch (slot) {
-            case 1: case 2: ret_stdcall(ctx, 1, 1); return true;
+            case 0: ret_stdcall(ctx, 3, 0x80004002u); return true; // QueryInterface (E_NOINTERFACE)
+            case 1: ret_stdcall(ctx, 1, ++oit->second.ref_count); return true;
+            case 2: {
+                if (oit->second.ref_count > 1u) { ret_stdcall(ctx, 1, --oit->second.ref_count); return true; }
+                aux_objects_.erase(this_va);
+                arena_.guest_heap_free(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
             case 3: { // CreateDevice(this, rguid, lplpDev, pUnkOuter)
                 const uint32_t out_va = read_arg(ctx, 2);
                 const uint32_t dev_va = alloc_aux_com(AuxComKind::IDirectInputDevice8, 32);
@@ -1202,12 +1603,34 @@ bool Win32Hle::dispatch_aux_com_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
                 return true;
             }
             case 4: ret_stdcall(ctx, 5, 0); return true; // EnumDevices
-            default: ret_stdcall(ctx, 1, 0); return true;
+            case 5: ret_stdcall(ctx, 2, 0); return true; // GetDeviceStatus
+            case 6: case 7: ret_stdcall(ctx, 3, 0); return true; // RunControlPanel / Initialize
+            case 8: ret_stdcall(ctx, 4, 0); return true; // FindDevice
+            case 9: ret_stdcall(ctx, 6, 0); return true; // EnumDevicesBySemantics
+            case 10: ret_stdcall(ctx, 5, 0); return true; // ConfigureDevices
+            default:
+                std::printf("[Win32Hle WARN] Unhandled IDirectInput8 slot %u\n", slot);
+                ret_stdcall(ctx, def_argc, 0);
+                return true;
         }
     } else if (kind == AuxComKind::IDirectInputDevice8) {
         switch (slot) {
-            case 1: case 2: case 7: case 8: case 25: ret_stdcall(ctx, 1, 0); return true; // AddRef/Release/Acquire/Unacquire/Poll
-            case 6: ret_stdcall(ctx, 3, 0); return true; // SetProperty
+            case 0: ret_stdcall(ctx, 3, 0x80004002u); return true; // QueryInterface
+            case 1: ret_stdcall(ctx, 1, ++oit->second.ref_count); return true;
+            case 2: {
+                if (oit->second.ref_count > 1u) { ret_stdcall(ctx, 1, --oit->second.ref_count); return true; }
+                aux_objects_.erase(this_va);
+                arena_.guest_heap_free(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
+            case 7: case 8: case 25: ret_stdcall(ctx, 1, 0); return true; // Acquire/Unacquire/Poll
+            case 3: case 11: case 12: case 15: case 21: case 22: case 24: case 31:
+                ret_stdcall(ctx, 2, 0); return true; // GetCapabilities/SetDataFormat/SetEventNotification/GetDeviceInfo/FF/Escape/GetImageInfo
+            case 5: case 6: case 13: case 16: case 20:
+                ret_stdcall(ctx, 3, 0); return true; // GetProperty/SetProperty/SetCooperativeLevel/RunControlPanel/GetEffectInfo
+            case 4: case 14: case 17: case 19: case 23: case 29: case 30:
+                ret_stdcall(ctx, 4, 0); return true; // EnumObjects/GetObjectInfo/Initialize/EnumEffects/EnumCreated/ActionMap
             case 9: { // GetDeviceState(this, cbData, lpvData)
                 const uint32_t cb = read_arg(ctx, 1);
                 const uint32_t dst = read_arg(ctx, 2);
@@ -1228,141 +1651,778 @@ bool Win32Hle::dispatch_aux_com_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
                 ret_stdcall(ctx, 3, 0);
                 return true;
             }
-            case 10: ret_stdcall(ctx, 5, 0); return true; // GetDeviceData
-            case 11: ret_stdcall(ctx, 2, 0); return true; // SetDataFormat
-            case 13: ret_stdcall(ctx, 3, 0); return true; // SetCooperativeLevel
-            default: ret_stdcall(ctx, 1, 0); return true;
+            case 10: { // GetDeviceData(this, cbObjectData, rgdod, pdwInOut, dwFlags)
+                const uint32_t pdw = read_arg(ctx, 3);
+                if (arena_.in_bounds(pdw, 4)) runtime::mem_w32(mem, pdw, 0);
+                ret_stdcall(ctx, 5, 0);
+                return true;
+            }
+            case 18: case 26: case 27: case 28:
+                ret_stdcall(ctx, 5, 0); return true; // CreateEffect/SendDeviceData/EnumEffectsInFile/WriteEffectToFile
+            default:
+                std::printf("[Win32Hle WARN] Unhandled IDirectInputDevice8 slot %u\n", slot);
+                ret_stdcall(ctx, def_argc, 0);
+                return true;
         }
     } else if (kind == AuxComKind::IDirectSound) {
         switch (slot) {
-            case 1: case 2: ret_stdcall(ctx, 1, 1); return true;
+            case 0: ret_stdcall(ctx, 3, 0x80004002u); return true; // QueryInterface
+            case 1: ret_stdcall(ctx, 1, ++oit->second.ref_count); return true;
+            case 2: {
+                if (oit->second.ref_count > 1u) { ret_stdcall(ctx, 1, --oit->second.ref_count); return true; }
+                aux_objects_.erase(this_va);
+                arena_.guest_heap_free(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
             case 3: { // CreateSoundBuffer(this, pcDSBufferDesc, ppDSBuffer, pUnkOuter)
                 const uint32_t desc_va = read_arg(ctx, 1);
                 const uint32_t out_va = read_arg(ctx, 2);
                 uint32_t bsz = 65536;
-                if (arena_.in_bounds(desc_va, 12)) {
+                uint32_t flags = 0, rate = 44100;
+                uint16_t ch = 2, bits = 16;
+                bool is_float = false;
+                if (arena_.in_bounds(desc_va, 20)) {
+                    flags = runtime::mem_r32(mem, desc_va + 4u);
                     const uint32_t d = runtime::mem_r32(mem, desc_va + 8u);
                     if (d > 0 && d < 8u * 1024u * 1024u) bsz = d;
+                    const uint32_t wfx_va = runtime::mem_r32(mem, desc_va + 16u);
+                    if (wfx_va && arena_.in_bounds(wfx_va, 16)) {
+                        const uint16_t wtag = runtime::mem_r16(mem, wfx_va + 0u);
+                        const uint16_t wc = runtime::mem_r16(mem, wfx_va + 2u);
+                        const uint32_t wr = runtime::mem_r32(mem, wfx_va + 4u);
+                        const uint16_t wb = runtime::mem_r16(mem, wfx_va + 14u);
+                        if (wc > 0) ch = wc;
+                        if (wr > 0) rate = wr;
+                        if (wb == 8u || wb == 16u || wb == 32u) bits = wb;
+                        if (wb == 32u) {
+                            if (wtag == 3u) {
+                                is_float = true;
+                            } else if (wtag == 0xfffeu && arena_.in_bounds(wfx_va, 40) &&
+                                       runtime::mem_r16(mem, wfx_va + 16u) >= 22u) {
+                                is_float = (runtime::mem_r32(mem, wfx_va + 24u) == 3u);
+                            }
+                        }
+                    }
                 }
                 const uint32_t sb_va = alloc_aux_com(AuxComKind::IDirectSoundBuffer, 24);
-                aux_objects_[sb_va].buf_size = bsz;
-                aux_objects_[sb_va].buf_va = arena_.guest_heap_alloc(bsz, 16);
+                auto& sb = aux_objects_[sb_va];
+                sb.buf_size = bsz;
+                sb.buf_va = arena_.guest_heap_alloc(bsz, 16);
+                if (sb.buf_va) dsound_buf_refs_[sb.buf_va] = 1u;
+                sb.sample_rate = rate;
+                sb.channels = ch;
+                sb.bits = bits;
+                sb.is_float = is_float;
+                sb.is_primary = (flags & 1u) != 0;
+                if (!sb.is_primary && sb.buf_va && arena_.in_bounds(sb.buf_va, bsz)) {
+                    audio_mixer_.register_buffer(sb_va, arena_.ptr(sb.buf_va), bsz, rate, ch, bits, is_float);
+                }
                 if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, sb_va);
                 ret_stdcall(ctx, 4, 0);
                 return true;
             }
+            case 4: case 8: case 9: case 10: case 11:
+                ret_stdcall(ctx, 2, 0); return true; // GetCaps/GetSpeakerConfig/SetSpeakerConfig/Initialize/VerifyCertification
+            case 5: { // DuplicateSoundBuffer(this, pOriginal, ppDuplicate)
+                const uint32_t orig_va = read_arg(ctx, 1);
+                const uint32_t out_va = read_arg(ctx, 2);
+                bool has_orig = false;
+                AuxComObj src_copy{};
+                if (auto orig_it = aux_objects_.find(orig_va); orig_it != aux_objects_.end()) {
+                    src_copy = orig_it->second;
+                    has_orig = true;
+                }
+                const uint32_t dup_va = alloc_aux_com(AuxComKind::IDirectSoundBuffer, 24);
+                if (has_orig) {
+                    auto& dst = aux_objects_[dup_va];
+                    dst.buf_va = src_copy.buf_va;
+                    dst.buf_size = src_copy.buf_size;
+                    dst.sample_rate = src_copy.sample_rate;
+                    dst.channels = src_copy.channels;
+                    dst.bits = src_copy.bits;
+                    dst.is_float = src_copy.is_float;
+                    dst.is_primary = src_copy.is_primary;
+                    if (dst.buf_va) ++dsound_buf_refs_[dst.buf_va];
+                    if (!dst.is_primary && dst.buf_va && arena_.in_bounds(dst.buf_va, dst.buf_size)) {
+                        audio_mixer_.register_buffer(dup_va, arena_.ptr(dst.buf_va), dst.buf_size,
+                                                     dst.sample_rate, dst.channels, dst.bits, dst.is_float);
+                    }
+                }
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, dup_va);
+                ret_stdcall(ctx, 3, 0);
+                return true;
+            }
             case 6: ret_stdcall(ctx, 3, 0); return true; // SetCooperativeLevel
-            default: ret_stdcall(ctx, 1, 0); return true;
+            case 7: ret_stdcall(ctx, 1, 0); return true; // Compact
+            default:
+                std::printf("[Win32Hle WARN] Unhandled IDirectSound slot %u\n", slot);
+                ret_stdcall(ctx, def_argc, 0);
+                return true;
         }
     } else if (kind == AuxComKind::IDirectSoundBuffer) {
         auto& obj = oit->second;
         switch (slot) {
-            case 1: case 2: ret_stdcall(ctx, 1, 1); return true;
+            case 0: ret_stdcall(ctx, 3, 0x80004002u); return true; // QueryInterface
+            case 1: ret_stdcall(ctx, 1, ++obj.ref_count); return true; // AddRef
+            case 2: {                                               // Release
+                if (obj.ref_count > 1u) {
+                    ret_stdcall(ctx, 1, --obj.ref_count);
+                    return true;
+                }
+                audio_mixer_.unregister_buffer(this_va);
+                obj.is_playing = false;
+                const uint32_t shared_buf = obj.buf_va;
+                aux_objects_.erase(this_va);
+                if (shared_buf) {
+                    auto rit = dsound_buf_refs_.find(shared_buf);
+                    if (rit != dsound_buf_refs_.end()) {
+                        if (rit->second > 1u) {
+                            --rit->second;
+                        } else {
+                            dsound_buf_refs_.erase(rit);
+                            arena_.guest_heap_free(shared_buf);
+                        }
+                    } else {
+                        arena_.guest_heap_free(shared_buf);
+                    }
+                }
+                arena_.guest_heap_free(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
+            case 3: { // GetCaps(this, pDSBufferCaps)
+                const uint32_t p = read_arg(ctx, 1);
+                if (arena_.in_bounds(p, 20)) {
+                    runtime::mem_w32(mem, p + 8u, obj.buf_size);
+                }
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
             case 4: { // GetCurrentPosition(this, pPlay, pWrite)
+                uint32_t play_b = 0, write_b = 0;
+                if (!obj.is_primary) audio_mixer_.get_positions(this_va, play_b, write_b);
                 const uint32_t p1 = read_arg(ctx, 1), p2 = read_arg(ctx, 2);
-                if (arena_.in_bounds(p1, 4)) runtime::mem_w32(mem, p1, 0);
-                if (arena_.in_bounds(p2, 4)) runtime::mem_w32(mem, p2, 0);
+                if (arena_.in_bounds(p1, 4)) runtime::mem_w32(mem, p1, play_b);
+                if (arena_.in_bounds(p2, 4)) runtime::mem_w32(mem, p2, write_b);
                 ret_stdcall(ctx, 3, 0);
+                return true;
+            }
+            case 5: ret_stdcall(ctx, 4, 0); return true; // GetFormat(this, pwfx, dwSizeAlloc, pdwSizeWritten)
+            case 6: { // GetVolume(this, plVolume)
+                const uint32_t p = read_arg(ctx, 1);
+                if (arena_.in_bounds(p, 4)) {
+                    runtime::mem_w32(mem, p, static_cast<uint32_t>(audio_mixer_.get_volume(this_va)));
+                }
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            case 7: { // GetPan(this, plPan)
+                const uint32_t p = read_arg(ctx, 1);
+                if (arena_.in_bounds(p, 4)) {
+                    runtime::mem_w32(mem, p, static_cast<uint32_t>(audio_mixer_.get_pan(this_va)));
+                }
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            case 8: { // GetFrequency(this, pdwFrequency)
+                const uint32_t p = read_arg(ctx, 1);
+                if (arena_.in_bounds(p, 4)) {
+                    runtime::mem_w32(mem, p, audio_mixer_.get_frequency(this_va));
+                }
+                ret_stdcall(ctx, 2, 0);
                 return true;
             }
             case 9: { // GetStatus(this, pdwStatus)
                 const uint32_t p = read_arg(ctx, 1);
-                if (arena_.in_bounds(p, 4)) runtime::mem_w32(mem, p, obj.is_playing ? 1u : 0u);
+                const bool playing = obj.is_primary ? obj.is_playing : audio_mixer_.is_playing(this_va);
+                if (arena_.in_bounds(p, 4)) runtime::mem_w32(mem, p, playing ? 1u : 0u);
                 ret_stdcall(ctx, 2, 0);
                 return true;
             }
+            case 10: ret_stdcall(ctx, 3, 0); return true; // Initialize(this, pDS, pcDesc)
             case 11: { // Lock(this, offset, bytes, pp1, pcb1, pp2, pcb2, flags)
                 const uint32_t off = read_arg(ctx, 1);
-                const uint32_t len = read_arg(ctx, 2);
+                const uint32_t req_len = read_arg(ctx, 2);
                 const uint32_t pp1 = read_arg(ctx, 3), pcb1 = read_arg(ctx, 4);
                 const uint32_t pp2 = read_arg(ctx, 5), pcb2 = read_arg(ctx, 6);
-                if (arena_.in_bounds(pp1, 4)) runtime::mem_w32(mem, pp1, obj.buf_va + (off % std::max(obj.buf_size, 1u)));
-                if (arena_.in_bounds(pcb1, 4)) runtime::mem_w32(mem, pcb1, std::min(len, obj.buf_size));
-                if (arena_.in_bounds(pp2, 4)) runtime::mem_w32(mem, pp2, 0);
-                if (arena_.in_bounds(pcb2, 4)) runtime::mem_w32(mem, pcb2, 0);
+                const uint32_t flags = read_arg(ctx, 7);
+                const uint32_t bsz = std::max(obj.buf_size, 1u);
+                const uint32_t start = (flags & 2u) ? 0u : (off % bsz); // DSBLOCK_ENTIREBUFFER=2
+                const uint32_t total = (flags & 2u) ? bsz : std::min(req_len, bsz);
+                const uint32_t part1 = std::min(total, bsz - start);
+                const uint32_t part2 = total - part1;
+                if (arena_.in_bounds(pp1, 4)) runtime::mem_w32(mem, pp1, obj.buf_va + start);
+                if (arena_.in_bounds(pcb1, 4)) runtime::mem_w32(mem, pcb1, part1);
+                if (arena_.in_bounds(pp2, 4)) runtime::mem_w32(mem, pp2, part2 ? obj.buf_va : 0u);
+                if (arena_.in_bounds(pcb2, 4)) runtime::mem_w32(mem, pcb2, part2);
                 ret_stdcall(ctx, 8, 0);
                 return true;
             }
-            case 12: obj.is_playing = true; ret_stdcall(ctx, 4, 0); return true; // Play
-            case 13: case 14: case 15: case 16: case 17: ret_stdcall(ctx, 2, 0); return true;
-            case 18: obj.is_playing = false; ret_stdcall(ctx, 1, 0); return true; // Stop
+            case 12: { // Play(this, reserved, priority, flags)
+                obj.is_playing = true;
+                if (!obj.is_primary) {
+                    const uint32_t flags = read_arg(ctx, 3);
+                    audio_mixer_.play(this_va, (flags & 1u) != 0);
+                }
+                ret_stdcall(ctx, 4, 0);
+                return true;
+            }
+            case 13: { // SetCurrentPosition(this, dwNewPosition)
+                if (!obj.is_primary) audio_mixer_.set_position(this_va, read_arg(ctx, 1));
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            case 14: { // SetFormat(this, pcfxFormat)
+                const uint32_t wfx_va = read_arg(ctx, 1);
+                if (wfx_va && arena_.in_bounds(wfx_va, 16)) {
+                    const uint16_t wtag = runtime::mem_r16(mem, wfx_va + 0u);
+                    const uint16_t wc = runtime::mem_r16(mem, wfx_va + 2u);
+                    const uint32_t wr = runtime::mem_r32(mem, wfx_va + 4u);
+                    const uint16_t wb = runtime::mem_r16(mem, wfx_va + 14u);
+                    if (wc > 0) obj.channels = wc;
+                    if (wr > 0) obj.sample_rate = wr;
+                    if (wb == 8u || wb == 16u || wb == 32u) {
+                        obj.bits = wb;
+                        obj.is_float = false;
+                        if (wb == 32u) {
+                            if (wtag == 3u) {
+                                obj.is_float = true;
+                            } else if (wtag == 0xfffeu && arena_.in_bounds(wfx_va, 40) &&
+                                       runtime::mem_r16(mem, wfx_va + 16u) >= 22u) {
+                                obj.is_float = (runtime::mem_r32(mem, wfx_va + 24u) == 3u);
+                            }
+                        }
+                    }
+                    if (!obj.is_primary) {
+                        audio_mixer_.set_format(this_va, obj.sample_rate, obj.channels, obj.bits, obj.is_float);
+                    }
+                }
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            case 15: { // SetVolume(this, lVolume)
+                if (!obj.is_primary) audio_mixer_.set_volume(this_va, static_cast<int32_t>(read_arg(ctx, 1)));
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            case 16: { // SetPan(this, lPan)
+                if (!obj.is_primary) audio_mixer_.set_pan(this_va, static_cast<int32_t>(read_arg(ctx, 1)));
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            case 17: { // SetFrequency(this, dwFrequency)
+                if (!obj.is_primary) audio_mixer_.set_frequency(this_va, read_arg(ctx, 1));
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            case 18: { // Stop
+                obj.is_playing = false;
+                if (!obj.is_primary) audio_mixer_.stop(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
             case 19: ret_stdcall(ctx, 5, 0); return true; // Unlock
-            default: ret_stdcall(ctx, 1, 0); return true;
+            case 20: ret_stdcall(ctx, 1, 0); return true; // Restore
+            default:
+                std::printf("[Win32Hle WARN] Unhandled IDirectSoundBuffer slot %u\n", slot);
+                ret_stdcall(ctx, 1, 0);
+                return true;
         }
     } else if (kind == AuxComKind::IMalloc) {
         switch (slot) {
-            case 1: case 2: ret_stdcall(ctx, 1, 1); return true;
-            case 5: ret_stdcall(ctx, 2, 0); return true; // Free
-            default: ret_stdcall(ctx, 1, 0); return true;
+            case 0: ret_stdcall(ctx, 3, 0x80004002u); return true; // QueryInterface
+            case 1: ret_stdcall(ctx, 1, ++oit->second.ref_count); return true;
+            case 2: {
+                if (oit->second.ref_count > 1u) { ret_stdcall(ctx, 1, --oit->second.ref_count); return true; }
+                aux_objects_.erase(this_va);
+                arena_.guest_heap_free(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
+            case 3: { // Alloc(this, cb)
+                const uint32_t cb = std::max(read_arg(ctx, 1), 1u);
+                ret_stdcall(ctx, 2, arena_.guest_heap_alloc(cb, 16));
+                return true;
+            }
+            case 4: { // Realloc(this, pv, cb)
+                const uint32_t pv = read_arg(ctx, 1);
+                const uint32_t cb = read_arg(ctx, 2);
+                if (cb == 0) {
+                    if (pv) arena_.guest_heap_free(pv);
+                    ret_stdcall(ctx, 3, 0);
+                    return true;
+                }
+                const uint32_t nv = arena_.guest_heap_alloc(cb, 16);
+                if (nv && pv) {
+                    const uint32_t old_sz = arena_.guest_heap_size(pv);
+                    if (old_sz != UINT32_MAX && arena_.in_bounds(pv, old_sz)) {
+                        std::memcpy(arena_.ptr(nv), arena_.ptr(pv), std::min(old_sz, cb));
+                    }
+                    arena_.guest_heap_free(pv);
+                }
+                ret_stdcall(ctx, 3, nv);
+                return true;
+            }
+            case 5: { // Free(this, pv)
+                const uint32_t pv = read_arg(ctx, 1);
+                if (pv) arena_.guest_heap_free(pv);
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            case 6: { // GetSize(this, pv)
+                const uint32_t pv = read_arg(ctx, 1);
+                ret_stdcall(ctx, 2, pv ? arena_.guest_heap_size(pv) : 0xffffffffu);
+                return true;
+            }
+            case 7: { // DidAlloc(this, pv)
+                const uint32_t pv = read_arg(ctx, 1);
+                ret_stdcall(ctx, 2, (pv && arena_.guest_heap_size(pv) != UINT32_MAX) ? 1u : 0u);
+                return true;
+            }
+            case 8: ret_stdcall(ctx, 1, 0); return true; // HeapMinimize
+            default:
+                std::printf("[Win32Hle WARN] Unhandled IMalloc slot %u\n", slot);
+                ret_stdcall(ctx, def_argc, 0);
+                return true;
         }
-    } else if (kind == AuxComKind::IGalaxy) {
-        // IGalaxy methods use MSVC __thiscall (ECX=this, stack has explicit args only).
+    } else if (kind == AuxComKind::IAMMultiMediaStream) {
+        auto session = oit->second.dshow;
         switch (slot) {
-            case 2: ret_stdcall(ctx, 3, 0); return true;  // Init(clientID, clientSecret, throwExceptions)
-            case 16: ret_stdcall(ctx, 0, 0); return true; // ListenerRegistrar() -> NULL
-            default: ret_stdcall(ctx, 0, 0); return true;
+            case 0: { // QueryInterface
+                const uint32_t ppv = read_arg(ctx, 2);
+                ++oit->second.ref_count;
+                if (arena_.in_bounds(ppv, 4)) runtime::mem_w32(mem, ppv, this_va);
+                ret_stdcall(ctx, 3, 0);
+                return true;
+            }
+            case 1: ret_stdcall(ctx, 1, ++oit->second.ref_count); return true;
+            case 2: { // Release
+                if (oit->second.ref_count > 1u) {
+                    ret_stdcall(ctx, 1, --oit->second.ref_count);
+                    return true;
+                }
+                if (session) session->player.stop();
+                aux_objects_.erase(this_va);
+                arena_.guest_heap_free(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
+            case 4: { // GetMediaStream(this, idPurpose, ppMediaStream)
+                const uint32_t out_va = read_arg(ctx, 2);
+                const uint32_t ms_va = alloc_aux_com(AuxComKind::IMediaStream, 16);
+                aux_objects_[ms_va].dshow = session;
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, ms_va);
+                ret_stdcall(ctx, 3, 0);
+                return true;
+            }
+            case 6: { // GetState(this, pCurrentState)
+                const uint32_t dst = read_arg(ctx, 1);
+                const uint32_t st = (session && session->player.is_playing()) ? 1u : 0u;
+                if (arena_.in_bounds(dst, 4)) runtime::mem_w32(mem, dst, st);
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            case 7: { // SetState(this, NewState)
+                const uint32_t st = read_arg(ctx, 1);
+                if (session) {
+                    if (st == 1u) session->player.start(virtual_frame_clock_);
+                    else session->player.stop();
+                }
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            case 12: ret_stdcall(ctx, 4, 0); return true; // Initialize(this, StreamType, dwFlags, pFilterGraph)
+            case 13: { // GetFilterGraph(this, ppGraphBuilder)
+                const uint32_t out_va = read_arg(ctx, 1);
+                const uint32_t gb_va = alloc_aux_com(AuxComKind::IGraphBuilder, 24);
+                aux_objects_[gb_va].dshow = session;
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, gb_va);
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            case 15: { // AddMediaStream(this, pStreamObject, pPurposeId, dwFlags, ppNewStream)
+                const uint32_t pid_va = read_arg(ctx, 2);
+                const uint32_t out_va = read_arg(ctx, 4);
+                if (session && arena_.in_bounds(pid_va, 4)) {
+                    const uint32_t d1 = runtime::mem_r32(mem, pid_va);
+                    if (d1 == 0xa35ff56bu) session->audio_requested = true; // MSPID_PrimaryAudio
+                }
+                if (out_va && arena_.in_bounds(out_va, 4)) {
+                    const uint32_t ms_va = alloc_aux_com(AuxComKind::IMediaStream, 16);
+                    aux_objects_[ms_va].dshow = session;
+                    runtime::mem_w32(mem, out_va, ms_va);
+                }
+                ret_stdcall(ctx, 5, 0);
+                return true;
+            }
+            case 16: { // OpenFile(this, pszFileNameW, dwFlags)
+                const uint32_t wpath_va = read_arg(ctx, 1);
+                const std::u16string ws = read_guest_wstr(wpath_va);
+                const std::string path = runtime::utf16_to_utf8(ws);
+                const auto resolved = vfs_.resolve(path);
+                if (!session || !resolved || !session->player.open(*resolved, session->audio_requested, &audio_mixer_)) {
+                    std::printf("[VideoPlayer WARN] OpenFile failed: '%s' resolved=%d\n",
+                                path.c_str(), resolved.has_value() ? 1 : 0);
+                    std::fflush(stdout);
+                    ret_stdcall(ctx, 3, 0x80004005u);
+                    return true;
+                }
+                if (session->surface_va) {
+                    arena_.guest_heap_free(session->surface_va);
+                    session->surface_va = 0;
+                }
+                const uint32_t w = session->player.width();
+                const uint32_t h = session->player.height();
+                session->surface_pitch = w * 2u;
+                session->surface_va = arena_.guest_heap_alloc(session->surface_pitch * h, 16);
+                if (session->surface_va && arena_.in_bounds(session->surface_va, session->surface_pitch * h)) {
+                    session->player.advance(arena_.ptr(session->surface_va), session->surface_pitch, virtual_frame_clock_);
+                }
+                ret_stdcall(ctx, 3, 0);
+                return true;
+            }
+            default: ret_stdcall(ctx, def_argc, 0); return true;
+        }
+    } else if (kind == AuxComKind::IGraphBuilder) {
+        switch (slot) {
+            case 0: ret_stdcall(ctx, 3, 0x80004002u); return true;
+            case 1: ret_stdcall(ctx, 1, ++oit->second.ref_count); return true;
+            case 2: {
+                if (oit->second.ref_count > 1u) { ret_stdcall(ctx, 1, --oit->second.ref_count); return true; }
+                aux_objects_.erase(this_va);
+                arena_.guest_heap_free(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
+            case 3: ret_stdcall(ctx, 3, 0); return true; // AddFilter
+            case 14: { // AddSourceFilter(this, lpcwstrFileName, lpcwstrFilterName, ppFilter)
+                const uint32_t out_va = read_arg(ctx, 3);
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0);
+                ret_stdcall(ctx, 4, 0);
+                return true;
+            }
+            default: ret_stdcall(ctx, def_argc, 0); return true;
+        }
+    } else if (kind == AuxComKind::IMediaStream) {
+        auto session = oit->second.dshow;
+        switch (slot) {
+            case 0: { // QueryInterface(this, riid, ppv)
+                const uint32_t riid = read_arg(ctx, 1);
+                const uint32_t ppv = read_arg(ctx, 2);
+                const uint32_t d1 = arena_.in_bounds(riid, 4) ? runtime::mem_r32(mem, riid) : 0u;
+                if (d1 == 0xf4104fceu) { // IID_IDirectDrawMediaStream
+                    const uint32_t ddms_va = alloc_aux_com(AuxComKind::IDirectDrawMediaStream, 20);
+                    aux_objects_[ddms_va].dshow = session;
+                    if (arena_.in_bounds(ppv, 4)) runtime::mem_w32(mem, ppv, ddms_va);
+                    ret_stdcall(ctx, 3, 0);
+                    return true;
+                }
+                ret_stdcall(ctx, 3, 0x80004002u);
+                return true;
+            }
+            case 1: ret_stdcall(ctx, 1, ++oit->second.ref_count); return true;
+            case 2: {
+                if (oit->second.ref_count > 1u) { ret_stdcall(ctx, 1, --oit->second.ref_count); return true; }
+                aux_objects_.erase(this_va);
+                arena_.guest_heap_free(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
+            case 8: { // EndOfStream(this, flags)
+                if (session) session->player.stop();
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            default: ret_stdcall(ctx, def_argc, 0); return true;
+        }
+    } else if (kind == AuxComKind::IDirectDrawMediaStream) {
+        auto session = oit->second.dshow;
+        switch (slot) {
+            case 0: ret_stdcall(ctx, 3, 0x80004002u); return true;
+            case 1: ret_stdcall(ctx, 1, ++oit->second.ref_count); return true;
+            case 2: {
+                if (oit->second.ref_count > 1u) { ret_stdcall(ctx, 1, --oit->second.ref_count); return true; }
+                aux_objects_.erase(this_va);
+                arena_.guest_heap_free(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
+            case 9: { // GetFormat(this, pDDSDCurrent, ppPalette, pDDSDDesired, pdwFlags)
+                const uint32_t ddsd1 = read_arg(ctx, 1);
+                const uint32_t ddsd2 = read_arg(ctx, 3);
+                const uint32_t w = session ? session->player.width() : 640u;
+                const uint32_t h = session ? session->player.height() : 320u;
+                const uint32_t pitch = w * 2u;
+                auto fill_ddsd = [&](uint32_t va) {
+                    if (!va || !arena_.in_bounds(va, 0x6c)) return;
+                    runtime::mem_w32(mem, va + 0x00, 0x6cu);
+                    runtime::mem_w32(mem, va + 0x04, 0x00001007u);
+                    runtime::mem_w32(mem, va + 0x08, h);
+                    runtime::mem_w32(mem, va + 0x0c, w);
+                    runtime::mem_w32(mem, va + 0x10, pitch);
+                };
+                fill_ddsd(ddsd1);
+                fill_ddsd(ddsd2);
+                ret_stdcall(ctx, 5, 0);
+                return true;
+            }
+            case 11: { // GetDirectDraw(this, ppDirectDraw)
+                const uint32_t out_va = read_arg(ctx, 1);
+                const uint32_t dd_va = alloc_aux_com(AuxComKind::IDirectDraw, 16);
+                aux_objects_[dd_va].dshow = session;
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, dd_va);
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            case 13: { // CreateSample(this, pSurface, pRect, dwFlags, ppSample)
+                const uint32_t out_va = read_arg(ctx, 4);
+                const uint32_t smp_va = alloc_aux_com(AuxComKind::IDirectDrawStreamSample, 12);
+                aux_objects_[smp_va].dshow = session;
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, smp_va);
+                ret_stdcall(ctx, 5, 0);
+                return true;
+            }
+            case 14: { // GetTimePerFrame(this, pFrameTime)
+                const uint32_t out_va = read_arg(ctx, 1);
+                const double fps = (session && session->player.fps() > 1.0) ? session->player.fps() : 60.0;
+                const uint64_t tpf = static_cast<uint64_t>(10000000.0 / fps);
+                if (arena_.in_bounds(out_va, 8)) runtime::mem_w64(mem, out_va, tpf);
+                ret_stdcall(ctx, 2, 0);
+                return true;
+            }
+            default: ret_stdcall(ctx, def_argc, 0); return true;
+        }
+    } else if (kind == AuxComKind::IDirectDraw) {
+        auto session = oit->second.dshow;
+        switch (slot) {
+            case 0: ret_stdcall(ctx, 3, 0x80004002u); return true;
+            case 1: ret_stdcall(ctx, 1, ++oit->second.ref_count); return true;
+            case 2: {
+                if (oit->second.ref_count > 1u) { ret_stdcall(ctx, 1, --oit->second.ref_count); return true; }
+                aux_objects_.erase(this_va);
+                arena_.guest_heap_free(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
+            case 6: { // CreateSurface(this, lpDDSD, lplpDDSurface, pUnkOuter)
+                const uint32_t out_va = read_arg(ctx, 2);
+                const uint32_t surf_va = alloc_aux_com(AuxComKind::IDirectDrawSurface, 36);
+                aux_objects_[surf_va].dshow = session;
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, surf_va);
+                ret_stdcall(ctx, 4, 0);
+                return true;
+            }
+            default: ret_stdcall(ctx, def_argc, 0); return true;
+        }
+    } else if (kind == AuxComKind::IDirectDrawStreamSample) {
+        auto session = oit->second.dshow;
+        switch (slot) {
+            case 0: ret_stdcall(ctx, 3, 0x80004002u); return true;
+            case 1: ret_stdcall(ctx, 1, ++oit->second.ref_count); return true;
+            case 2: {
+                if (oit->second.ref_count > 1u) { ret_stdcall(ctx, 1, --oit->second.ref_count); return true; }
+                aux_objects_.erase(this_va);
+                arena_.guest_heap_free(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
+            case 6: { // Update(this, dwFlags, hEvent, pfnAPC, dwAPCData)
+                uint32_t hr = 0x00040003u; // MS_S_ENDOFSTREAM
+                if (session && session->surface_va &&
+                    arena_.in_bounds(session->surface_va, session->surface_pitch * session->player.height())) {
+                    const uint32_t cur_p = d3d9_.present_count();
+                    const bool do_step = !virtual_frame_clock_ || (session->last_virtual_present != cur_p);
+                    if (do_step) {
+                        session->last_virtual_present = cur_p;
+                        if (session->player.advance(arena_.ptr(session->surface_va), session->surface_pitch, virtual_frame_clock_)) {
+                            hr = 0;
+                        }
+                    } else if (!session->player.is_eof()) {
+                        hr = 0;
+                    }
+                }
+                ret_stdcall(ctx, 5, hr);
+                return true;
+            }
+            default: ret_stdcall(ctx, def_argc, 0); return true;
+        }
+    } else if (kind == AuxComKind::IDirectDrawSurface) {
+        auto session = oit->second.dshow;
+        switch (slot) {
+            case 0: ret_stdcall(ctx, 3, 0x80004002u); return true;
+            case 1: ret_stdcall(ctx, 1, ++oit->second.ref_count); return true;
+            case 2: {
+                if (oit->second.ref_count > 1u) { ret_stdcall(ctx, 1, --oit->second.ref_count); return true; }
+                aux_objects_.erase(this_va);
+                arena_.guest_heap_free(this_va);
+                ret_stdcall(ctx, 1, 0);
+                return true;
+            }
+            case 25: { // Lock(this, lpDestRect, lpDDSurfaceDesc, dwFlags, hEvent)
+                const uint32_t ddsd_va = read_arg(ctx, 2);
+                if (!session || !session->surface_va) {
+                    ret_stdcall(ctx, 5, 0x80004005u);
+                    return true;
+                }
+                const uint32_t w = session->player.width();
+                const uint32_t h = session->player.height();
+                if (arena_.in_bounds(ddsd_va, 0x6c)) {
+                    runtime::mem_w32(mem, ddsd_va + 0x00, 0x6cu);
+                    runtime::mem_w32(mem, ddsd_va + 0x08, h);
+                    runtime::mem_w32(mem, ddsd_va + 0x0c, w);
+                    runtime::mem_w32(mem, ddsd_va + 0x10, session->surface_pitch);
+                    runtime::mem_w32(mem, ddsd_va + 0x24, session->surface_va);
+                }
+                ret_stdcall(ctx, 5, 0);
+                return true;
+            }
+            case 32: ret_stdcall(ctx, 2, 0); return true; // Unlock(this, lpRect)
+            default: ret_stdcall(ctx, def_argc, 0); return true;
         }
     }
-    ret_stdcall(ctx, 1, 0);
+    ret_stdcall(ctx, def_argc, 0);
     return true;
 }
 
 bool Win32Hle::dispatch_kernel32_dyn_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
-    auto it = kernel32_dyn_stubs_.find(stub_va);
-    if (it == kernel32_dyn_stubs_.end()) return false;
-    const std::string& name = it->second;
-    if (name == "EncodePointer" || name == "DecodePointer") {
-        ret_stdcall(ctx, 1, read_arg(ctx, 0));
-    } else if (name == "FlsAlloc") {
-        ret_stdcall(ctx, 1, next_tls_slot_++);
-    } else if (name == "FlsFree") {
-        tls_values_.erase(read_arg(ctx, 0));
-        ret_stdcall(ctx, 1, 1);
-    } else if (name == "FlsGetValue") {
-        ret_stdcall(ctx, 1, tls_values_[read_arg(ctx, 0)]);
-    } else if (name == "FlsSetValue") {
-        tls_values_[read_arg(ctx, 0)] = read_arg(ctx, 1);
-        ret_stdcall(ctx, 2, 1);
-    } else if (name == "IsProcessorFeaturePresent") {
-        const uint32_t feat = read_arg(ctx, 0);
-        ret_stdcall(ctx, 1, (feat == 6u || feat == 10u) ? 1u : 0u); // SSE / SSE2
-    } else if (name == "InitializeCriticalSectionEx") {
-        ret_stdcall(ctx, 3, 1);
-    } else {
-        ret_stdcall(ctx, 0, 0);
+    if (stub_va < kKernel32StubBase || stub_va >= kKernel32StubBase + 8u * 4u || ((stub_va - kKernel32StubBase) & 3u) != 0u) {
+        return false;
     }
-    return true;
+    switch ((stub_va - kKernel32StubBase) >> 2) {
+        case 0: // EncodePointer
+        case 1: // DecodePointer
+            ret_stdcall(ctx, 1, read_arg(ctx, 0));
+            return true;
+        case 2: { // FlsAlloc
+            const uint32_t slot = next_tls_slot_++;
+            if (slot < tls_values_.size()) tls_values_[slot] = 0;
+            ret_stdcall(ctx, 1, slot);
+            return true;
+        }
+        case 3: { // FlsFree
+            const uint32_t slot = read_arg(ctx, 0);
+            if (slot < tls_values_.size()) tls_values_[slot] = 0;
+            ret_stdcall(ctx, 1, 1);
+            return true;
+        }
+        case 4: { // FlsGetValue
+            const uint32_t slot = read_arg(ctx, 0);
+            ret_stdcall(ctx, 1, slot < tls_values_.size() ? tls_values_[slot] : 0u);
+            return true;
+        }
+        case 5: { // FlsSetValue
+            const uint32_t slot = read_arg(ctx, 0);
+            if (slot < tls_values_.size()) tls_values_[slot] = read_arg(ctx, 1);
+            ret_stdcall(ctx, 2, 1);
+            return true;
+        }
+        case 6: { // IsProcessorFeaturePresent
+            const uint32_t feat = read_arg(ctx, 0);
+            ret_stdcall(ctx, 1, (feat == 6u || feat == 10u) ? 1u : 0u); // SSE / SSE2
+            return true;
+        }
+        case 7: // InitializeCriticalSectionEx
+            ret_stdcall(ctx, 3, 1);
+            return true;
+        default:
+            ret_stdcall(ctx, 0, 0);
+            return true;
+    }
+}
+
+void Win32Hle::pump_mm_timers() {
+    if (in_mm_timer_ || mm_timers_.empty()) return;
+    const uint32_t now = virtual_frame_clock_ ? virtual_clock_ms_ : monotonic_ms();
+    std::vector<MmTimer> due;
+    for (auto it = mm_timers_.begin(); it != mm_timers_.end();) {
+        if (now - it->last_fire_ms >= it->delay_ms) {
+            it->last_fire_ms = now;
+            due.push_back(*it);
+            if (!it->periodic) {
+                it = mm_timers_.erase(it);
+                continue;
+            }
+        }
+        ++it;
+    }
+    if (due.empty()) return;
+    in_mm_timer_ = true;
+    uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
+    for (const auto& t : due) {
+        runtime::GuestCtx cb_ctx{};
+        // Dedicated 256 KiB timer callback stack below main stack (kStackTop - 1 MiB) prevents touching main frame.
+        cb_ctx.esp = runtime::GuestArena::kStackTop - 0x00100000u;
+        cb_ctx.ebp = cb_ctx.esp;
+        cb_ctx.fs_base = runtime::GuestArena::kTebBase;
+        runtime::push32(&cb_ctx, mem, 0u);
+        runtime::push32(&cb_ctx, mem, 0u);
+        runtime::push32(&cb_ctx, mem, t.user_data);
+        runtime::push32(&cb_ctx, mem, 0u);
+        runtime::push32(&cb_ctx, mem, t.id);
+        runtime::push32(&cb_ctx, mem, 0xdeadbeefu);
+        dispatch_indirect(cb_ctx, t.fn_va);
+    }
+    in_mm_timer_ = false;
 }
 
 void Win32Hle::dispatch_indirect(runtime::GuestCtx& ctx, uint32_t target_va) {
-    if (target_va >= kIatStubBase && target_va < kIatStubEnd) {
-        auto it = iat_stub_to_iat_.find(target_va);
-        if (it != iat_stub_to_iat_.end()) {
-            dispatch_import(ctx, it->second);
-            return;
+    struct DepthGuard {
+        uint32_t& d;
+        DepthGuard(uint32_t& ref) : d(ref) { ++d; }
+        ~DepthGuard() { --d; }
+    };
+    DepthGuard dg(dispatch_depth_);
+    if (dispatch_depth_ > 256) {
+        std::printf("[ZweiNX FATAL] dispatch_indirect depth > 256! target=0x%08X esp=0x%08X ebp=0x%08X\n",
+                    target_va, ctx.esp, ctx.ebp);
+        std::fflush(stdout);
+        ctx.halted = true;
+        return;
+    }
+    uint32_t cur = target_va;
+    while (!ctx.halted) {
+        if (cur < D3D9Hle::kComStubBase) {
+            if (auto fn = lookup_function(cur)) {
+                if (!arena_.in_bounds(ctx.esp, 4)) {
+                    std::printf("[ZweiNX FATAL] Guest ESP out of bounds! cur=0x%08X esp=0x%08X ebp=0x%08X\n",
+                                cur, ctx.esp, ctx.ebp);
+                    std::fflush(stdout);
+                    ctx.halted = true;
+                    return;
+                }
+                fn(&ctx, arena_.ptr(runtime::GuestArena::kArenaBase), this);
+            } else {
+                missed_indirect_.insert(cur);
+                (void)runtime::pop32(&ctx, arena_.ptr(runtime::GuestArena::kArenaBase));
+                ctx.eax = 0;
+            }
+        } else if (d3d9_.is_com_stub(cur)) {
+            d3d9_.dispatch_com_stub(ctx, cur);
+        } else if (cur >= kIatStubBase && cur < kIatStubEnd) {
+            const uint32_t idx = (cur - kIatStubBase) >> 2;
+            if (((cur - kIatStubBase) & 3u) == 0u && idx < iat_stub_to_iat_.size()) {
+                dispatch_import(ctx, iat_stub_to_iat_[idx]);
+            } else {
+                missed_indirect_.insert(cur);
+                (void)runtime::pop32(&ctx, arena_.ptr(runtime::GuestArena::kArenaBase));
+                ctx.eax = 0;
+            }
+        } else if (cur >= kPacksStubBase && cur < kKernel32StubBase && dispatch_packs_stub(ctx, cur)) {
+        } else if (cur >= kKernel32StubBase && cur < kIatStubBase && dispatch_kernel32_dyn_stub(ctx, cur)) {
+        } else if (cur >= kAuxComStubBase && cur < kAuxComStubEnd && dispatch_aux_com_stub(ctx, cur)) {
+        } else {
+            missed_indirect_.insert(cur);
+            (void)runtime::pop32(&ctx, arena_.ptr(runtime::GuestArena::kArenaBase));
+            ctx.eax = 0;
         }
-    }
-    if (d3d9_.is_com_stub(target_va)) {
-        d3d9_.dispatch_com_stub(ctx, target_va);
+        if (!ctx.halted && ctx.tail_target != 0u) {
+            cur = ctx.tail_target;
+            ctx.tail_target = 0u;
+            continue;
+        }
         return;
     }
-    if (dispatch_packs_stub(ctx, target_va)) {
-        return;
-    }
-    if (dispatch_kernel32_dyn_stub(ctx, target_va)) {
-        return;
-    }
-    if (target_va >= kAuxComStubBase && target_va < kAuxComStubEnd && dispatch_aux_com_stub(ctx, target_va)) {
-        return;
-    }
-    if (auto fn = lookup_function(target_va)) {
-        fn(&ctx, arena_.ptr(runtime::GuestArena::kArenaBase), this);
-        return;
-    }
-    missed_indirect_.insert(target_va);
-    uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
-    (void)runtime::pop32(&ctx, mem);
-    ctx.eax = 0;
 }
 
 } // namespace zweinx::hle

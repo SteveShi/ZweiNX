@@ -2,7 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace zweinx::runtime {
@@ -44,16 +47,29 @@ public:
     uint32_t entry_point_va() const { return entry_point_va_; }
     uint32_t image_size() const { return image_size_; }
     uint32_t guest_heap_alloc(uint32_t bytes, uint32_t align = 16);
+    bool guest_heap_free(uint32_t va);
+    uint32_t guest_heap_size(uint32_t va) const;
+    uint32_t heap_used_bytes() const { return heap_used_bytes_; }
 
     const std::vector<PeSectionInfo>& sections() const { return sections_; }
     const std::vector<PeImportEntry>& imports() const { return imports_; }
 
 private:
+    void reset_heap(uint32_t base_va);
+
+    struct HeapBlock {
+        uint32_t alloc_sz = 0;
+        uint32_t req_sz = 0;
+    };
+
     std::vector<uint8_t> mem_;
     uint32_t image_base_ = kArenaBase;
     uint32_t entry_point_va_ = 0;
     uint32_t image_size_ = 0;
-    uint32_t heap_cursor_ = 0x04000000;
+    uint32_t heap_base_ = 0x04000000;
+    uint32_t heap_used_bytes_ = 0;
+    std::map<uint32_t, uint32_t> free_blocks_;
+    std::unordered_map<uint32_t, HeapBlock> alloc_blocks_;
     std::vector<PeSectionInfo> sections_;
     std::vector<PeImportEntry> imports_;
 };

@@ -89,13 +89,101 @@ std::string Vfs::normalize_key(const std::string& path) {
 
 bool Vfs::mount_directory(const std::string& root_dir) {
     index_.clear();
+    miss_cache_.clear();
+    dir_cache_.clear();
     root_dir_ = root_dir;
+    lazy_mode_ = false;
     walk_posix_dir(root_dir, "", index_);
     return !index_.empty();
 }
 
+bool Vfs::mount_directory_lazy(const std::string& root_dir) {
+    index_.clear();
+    miss_cache_.clear();
+    dir_cache_.clear();
+    root_dir_ = root_dir;
+    lazy_mode_ = true;
+    DIR* dir = ::opendir(root_dir.c_str());
+    if (!dir) return false;
+    ::closedir(dir);
+    return true;
+}
+
+const std::unordered_map<std::string, Vfs::DirEntry>& Vfs::load_dir_entries(const std::string& dir_path) const {
+    auto it = dir_cache_.find(dir_path);
+    if (it != dir_cache_.end()) return it->second;
+    auto& entries = dir_cache_[dir_path];
+    DIR* dir = ::opendir(dir_path.c_str());
+    if (!dir) return entries;
+    while (struct dirent* ent = ::readdir(dir)) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        const std::string name = ent->d_name;
+        std::string lower = name;
+        for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        bool is_dir = false;
+#if defined(DT_DIR) && defined(DT_REG)
+        if (ent->d_type == DT_DIR) {
+            is_dir = true;
+        } else if (ent->d_type == DT_REG) {
+            is_dir = false;
+        } else
+#endif
+        {
+            const std::string full = (!dir_path.empty() && dir_path.back() == '/')
+                                         ? (dir_path + name)
+                                         : (dir_path + "/" + name);
+            struct stat st{};
+            if (::stat(full.c_str(), &st) == 0) is_dir = S_ISDIR(st.st_mode);
+        }
+        entries.emplace(std::move(lower), DirEntry{name, is_dir});
+    }
+    ::closedir(dir);
+    return entries;
+}
+
+std::optional<std::string> Vfs::resolve_lazy_key(const std::string& key) const {
+    if (key.empty()) return std::nullopt;
+    auto hit = index_.find(key);
+    if (hit != index_.end()) return hit->second;
+    if (miss_cache_.count(key)) return std::nullopt;
+
+    std::string cur = root_dir_;
+    size_t pos = 0;
+    while (pos < key.size()) {
+        size_t slash = key.find('/', pos);
+        const bool is_last = (slash == std::string::npos);
+        const std::string seg = is_last ? key.substr(pos) : key.substr(pos, slash - pos);
+        const auto& entries = load_dir_entries(cur);
+        auto eit = entries.find(seg);
+        if (eit == entries.end() || (!is_last && !eit->second.is_dir)) {
+            miss_cache_[key] = true;
+            return std::nullopt;
+        }
+        if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+        cur += eit->second.actual_name;
+        if (is_last) {
+            if (eit->second.is_dir) {
+                miss_cache_[key] = true;
+                return std::nullopt;
+            }
+            index_.emplace(key, cur);
+            return cur;
+        }
+        pos = slash + 1;
+    }
+    miss_cache_[key] = true;
+    return std::nullopt;
+}
+
 std::optional<std::string> Vfs::resolve(const std::string& guest_rel_path) const {
     const std::string key = normalize_key(guest_rel_path);
+    if (lazy_mode_) {
+        if (auto p = resolve_lazy_key(key)) return p;
+        if (key.rfind("data/", 0) != 0) {
+            if (auto p = resolve_lazy_key("data/" + key)) return p;
+        }
+        return std::nullopt;
+    }
     auto it = index_.find(key);
     if (it != index_.end()) {
         return it->second;

@@ -1,6 +1,9 @@
 #include "rhi/rhi_deko3d.hpp"
+#include "runtime/recomp_profiler.hpp"
+#include "shaders/shader_table.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -11,14 +14,16 @@ namespace {
 
 constexpr uint32_t kCmdBufSize = 4u * 1024u * 1024u;
 constexpr uint32_t kUploadCmdSize = 64u * 1024u;
-constexpr uint32_t kDataPoolSize = 32u * 1024u * 1024u;
-constexpr uint32_t kDynamicRingSize = 16u * 1024u * 1024u;
-constexpr uint32_t kTexPoolSize = 256u * 1024u * 1024u;
-constexpr uint32_t kStagingPoolSize = 16u * 1024u * 1024u;
-constexpr uint32_t kCodePoolSize = 2u * 1024u * 1024u;
-constexpr uint32_t kVsUboSize = 192u * 16u;
-constexpr uint32_t kPsUboSize = 16u * 16u;
-constexpr uint32_t kUboPoolSize = DK_MEMBLOCK_ALIGNMENT;
+constexpr uint32_t kDataPoolSize = 64u * 1024u * 1024u;
+constexpr uint32_t kDynamicRingSize = 32u * 1024u * 1024u;
+constexpr uint32_t kTexPoolSize = 384u * 1024u * 1024u;
+constexpr uint32_t kStagingPoolSize = 32u * 1024u * 1024u;
+constexpr uint32_t kCodePoolSize = 4u * 1024u * 1024u;
+constexpr uint32_t kVsUboCopySize = 97u * 16u; // u_c[0..95] guest constants + u_c[96].x yFlip.
+constexpr uint32_t kVsUboSize = 1792u; // Aligned to DK_UNIFORM_BUF_ALIGNMENT (256 B) for bindUniformBuffer.
+constexpr uint32_t kPsUboCopySize = 20u * 16u;
+constexpr uint32_t kPsUboSize = 512u; // Aligned to DK_UNIFORM_BUF_ALIGNMENT (256 B) for bindUniformBuffer.
+constexpr uint32_t kUboRingSize = 8u * 1024u * 1024u;
 
 struct DkshHeader {
     uint32_t magic;
@@ -31,6 +36,18 @@ struct DkshHeader {
 
 uint32_t align_up(uint32_t v, uint32_t a) {
     return (v + a - 1u) & ~(a - 1u);
+}
+
+uint32_t calc_mip_levels(uint32_t w, uint32_t h, bool render_target) {
+    if (render_target || w < 64u || h < 64u) return 1u;
+    if ((w & (w - 1u)) != 0u || (h & (h - 1u)) != 0u) return 1u;
+    uint32_t levels = 1u;
+    uint32_t m = std::min(w, h);
+    while (m > 4u && levels < 8u) {
+        m >>= 1;
+        ++levels;
+    }
+    return levels;
 }
 
 DkBlendFactor map_d3d_blend(uint8_t f) {
@@ -50,10 +67,119 @@ DkBlendFactor map_d3d_blend(uint8_t f) {
     }
 }
 
+DkBlendOp map_d3d_blend_op(uint8_t op) {
+    switch (op) {
+        case 2: return DkBlendOp_Sub;
+        case 3: return DkBlendOp_RevSub;
+        case 4: return DkBlendOp_Min;
+        case 5: return DkBlendOp_Max;
+        default: return DkBlendOp_Add;
+    }
+}
+
+DkCompareOp map_d3d_cmp(uint8_t f) {
+    if (f >= 1u && f <= 8u) return static_cast<DkCompareOp>(f);
+    return DkCompareOp_Lequal;
+}
+
 } // namespace
+
+void Deko3dBackend::PoolAllocator::reset(uint32_t cap) {
+    capacity = cap;
+    used_bytes = 0;
+    free_blocks.clear();
+    if (cap > 0) free_blocks[0] = cap;
+}
+
+uint32_t Deko3dBackend::PoolAllocator::alloc(uint32_t size, uint32_t align) {
+    if (size == 0) return UINT32_MAX;
+    const uint32_t eff_align = std::max(align, 256u);
+    const uint32_t alloc_sz = align_up(size, 256u);
+    for (auto it = free_blocks.begin(); it != free_blocks.end(); ++it) {
+        const uint32_t blk_start = it->first;
+        const uint32_t blk_size = it->second;
+        const uint32_t aligned = align_up(blk_start, eff_align);
+        const uint64_t pad = static_cast<uint64_t>(aligned) - blk_start;
+        if (pad + alloc_sz > blk_size) continue;
+        free_blocks.erase(it);
+        if (pad > 0) free_blocks[blk_start] = static_cast<uint32_t>(pad);
+        const uint32_t tail_start = aligned + alloc_sz;
+        const uint32_t blk_end = blk_start + blk_size;
+        if (tail_start < blk_end) free_blocks[tail_start] = blk_end - tail_start;
+        used_bytes += alloc_sz;
+        return aligned;
+    }
+    return UINT32_MAX;
+}
+
+void Deko3dBackend::PoolAllocator::free(uint32_t offset, uint32_t size) {
+    if (size == 0) return;
+    uint32_t start = offset;
+    uint32_t sz = align_up(size, 256u);
+    used_bytes = (used_bytes >= sz) ? (used_bytes - sz) : 0u;
+
+    auto next = free_blocks.lower_bound(start);
+    if (next != free_blocks.end() && start + sz == next->first) {
+        sz += next->second;
+        next = free_blocks.erase(next);
+    }
+    if (next != free_blocks.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == start) {
+            prev->second += sz;
+            return;
+        }
+    }
+    free_blocks[start] = sz;
+}
 
 Deko3dBackend::~Deko3dBackend() {
     shutdown();
+}
+
+void Deko3dBackend::on_cmdbuf_add_mem(void* user_data, DkCmdBuf cmdbuf, size_t min_req_size) {
+    auto* ctx = static_cast<CmdBufOverflowCtx*>(user_data);
+    if (!ctx || !ctx->self) return;
+    Deko3dBackend& self = *ctx->self;
+    const uint32_t min_chunk = (ctx->slot < 0) ? kUploadCmdSize : (1024u * 1024u);
+    const uint32_t alloc_sz = align_up(static_cast<uint32_t>(std::max<size_t>(min_req_size, min_chunk)), DK_MEMBLOCK_ALIGNMENT);
+    dk::UniqueMemBlock blk = dk::MemBlockMaker{self.device_, alloc_sz}
+        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
+        .create();
+    dkCmdBufAddMemory(cmdbuf, blk, 0, alloc_sz);
+    if (ctx->slot < 0) {
+        self.upload_cmd_overflow_.push_back(std::move(blk));
+    } else if (static_cast<uint32_t>(ctx->slot) < kMaxInFlight) {
+        self.cmdbuf_overflow_[static_cast<uint32_t>(ctx->slot)].push_back(std::move(blk));
+    }
+}
+
+void Deko3dBackend::reset_cmdbuf_if_overflowed(int slot) {
+    if (slot < 0) {
+        if (upload_cmd_overflow_.empty()) return;
+        upload_cmdbuf_.destroy();
+        upload_cmd_overflow_.clear();
+        upload_cmdbuf_ = dk::CmdBufMaker{device_}
+            .setUserData(&upload_cb_ctx_)
+            .setCbAddMem(&Deko3dBackend::on_cmdbuf_add_mem)
+            .create();
+        upload_cmdbuf_.addMemory(upload_cmd_memblock_, 0, kUploadCmdSize);
+    } else if (static_cast<uint32_t>(slot) < kMaxInFlight) {
+        const uint32_t s = static_cast<uint32_t>(slot);
+        if (cmdbuf_overflow_[s].empty()) return;
+        cmdbufs_[s].destroy();
+        cmdbuf_overflow_[s].clear();
+        cmdbufs_[s] = dk::CmdBufMaker{device_}
+            .setUserData(&cmdbuf_cb_ctx_[s])
+            .setCbAddMem(&Deko3dBackend::on_cmdbuf_add_mem)
+            .create();
+        cmdbufs_[s].addMemory(cmdbuf_memblocks_[s], 0, kCmdBufSize);
+    }
+}
+
+void Deko3dBackend::mark_all_consts_dirty() {
+    vs_ubo_dirty_ = true;
+    ps_ubo_dirty_ = true;
 }
 
 bool Deko3dBackend::load_dksh_file(const std::string& path, dk::Shader& out_shader) {
@@ -88,44 +214,400 @@ bool Deko3dBackend::load_dksh_file(const std::string& path, dk::Shader& out_shad
     return true;
 }
 
-void Deko3dBackend::upload_rgba_to_image(const dk::Image& img, uint32_t w, uint32_t h, const void* data, size_t size) {
-    if (!initialized_ || !data || w == 0 || h == 0) return;
-    const size_t bytes = std::min(size, static_cast<size_t>(w) * h * 4u);
-    if (bytes > kStagingPoolSize) return;
+void Deko3dBackend::wait_slot(uint32_t slot) {
+    if (!frame_submitted_[slot]) return;
+    const uint64_t t0 = armGetSystemTick();
+    frame_fences_[slot].wait(-1);
+    stat_wait_fence_ns_ += armTicksToNs(armGetSystemTick() - t0);
+    frame_submitted_[slot] = false;
+    on_slot_complete(slot);
+}
 
-    std::memcpy(staging_memblock_.getCpuAddr(), data, bytes);
-    queue_.waitIdle();
-    upload_cmdbuf_.clear();
-    dk::ImageView view{img};
-    const DkCopyBuf src{staging_memblock_.getGpuAddr(), 0, 0};
-    const DkImageRect rect{0, 0, 0, w, h, 1};
-    upload_cmdbuf_.copyBufferToImage(src, view, rect);
-    upload_cmdbuf_.barrier(DkBarrier_Primitives, DkInvalidateFlags_Image);
+void Deko3dBackend::on_slot_complete(uint32_t slot) {
+    if (slot_has_gpu_query_[slot]) {
+        const auto* q = reinterpret_cast<const uint64_t*>(
+            static_cast<const uint8_t*>(query_memblock_.getCpuAddr()) + slot * (kMaxGpuPasses + 2u) * 16u);
+#ifdef ZWEINX_PROFILE_RECOMP
+        const uint32_t pcnt = slot_pass_count_[slot];
+        if (pcnt > 0u && pcnt <= kMaxGpuPasses) {
+            const uint64_t t_start = q[1];
+            const uint64_t t_end = q[pcnt * 2u + 1u];
+            if (t_end > t_start) {
+                stat_gpu_ns_ += dkTimestampToNs(t_end - t_start);
+                ++stat_gpu_frames_;
+                last_pass_count_ = pcnt;
+                for (uint32_t p = 0; p < pcnt; ++p) {
+                    last_passes_[p] = slot_passes_[slot][p];
+                    const uint64_t pt0 = q[p * 2u + 1u];
+                    const uint64_t pt1 = q[(p + 1u) * 2u + 1u];
+                    last_pass_ms_[p] = (pt1 > pt0) ? (static_cast<double>(dkTimestampToNs(pt1 - pt0)) * 1e-6) : 0.0;
+                }
+            }
+        }
+        slot_pass_count_[slot] = 0;
+#else
+        const uint64_t t_start = q[1];
+        const uint64_t t_end = q[3];
+        if (t_end > t_start) {
+            stat_gpu_ns_ += dkTimestampToNs(t_end - t_start);
+            ++stat_gpu_frames_;
+        }
+#endif
+        slot_has_gpu_query_[slot] = false;
+    }
+    if (slot_epochs_[slot] > completed_epoch_) {
+        completed_epoch_ = slot_epochs_[slot];
+    }
+    auto* data_cpu = static_cast<uint8_t*>(data_memblock_.getCpuAddr());
+    for (BufferHandle h : slot_renamed_[slot]) {
+        if (h == 0 || h >= buffers_.size() || !buffers_[h].alive) continue;
+        DkBuf& b = buffers_[h];
+        if (b.active_in_ring && b.active_ring_slot == slot && b.data_used_epoch <= completed_epoch_) {
+            if (!b.shadow.empty()) {
+                std::memcpy(data_cpu + b.offset, b.shadow.data(), b.size);
+                b.shadow.clear();
+                b.shadow.shrink_to_fit();
+            }
+            b.active_in_ring = false;
+            buf_cache_dirty_ = true;
+        }
+    }
+    slot_renamed_[slot].clear();
+    for (const auto& r : retire_queues_[slot]) {
+        if (r.is_tex) {
+            tex_pool_.free(r.off0, r.sz0);
+            if (r.sz1 > 0) tex_pool_.free(r.off1, r.sz1);
+            if (r.desc_slot > 0) free_desc_slots_.push_back(r.desc_slot);
+        } else {
+            data_pool_.free(r.off0, r.sz0);
+        }
+    }
+    retire_queues_[slot].clear();
+    ubo_ring_cursors_[slot] = 0;
+    dynamic_ring_cursors_[slot] = 0;
+    staging_cursors_[slot] = 0;
+    reset_cmdbuf_if_overflowed(static_cast<int>(slot));
+}
+
+void Deko3dBackend::flush_upload_batch() {
+    if (!initialized_ || !upload_batch_open_) return;
+    upload_batch_open_ = false;
+    upload_staging_cursor_ = 0;
+    upload_cmdbuf_.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     queue_.submitCommands(upload_cmdbuf_.finishList());
     queue_.waitIdle();
+    reset_cmdbuf_if_overflowed(-1);
+    images_dirty_ = true;
+}
+
+void Deko3dBackend::wait_all_idle() {
+    if (!initialized_) return;
+    flush_upload_batch();
+    queue_.waitIdle();
+    for (uint32_t i = 0; i < kMaxInFlight; ++i) {
+        frame_submitted_[i] = false;
+        on_slot_complete(i);
+    }
+    completed_epoch_ = epoch_;
+    ++epoch_;
+}
+
+void Deko3dBackend::ensure_in_frame() {
+    if (!initialized_ || in_frame_) return;
+    flush_upload_batch();
+    wait_slot(frame_slot_);
+    cur_cmdbuf().clear();
+    in_frame_ = true;
+    slot_epochs_[frame_slot_] = epoch_;
+    {
+        const DkGpuAddr qbase = query_memblock_.getGpuAddr() + frame_slot_ * (kMaxGpuPasses + 2u) * 16u;
+#ifdef ZWEINX_PROFILE_RECOMP
+        uint32_t rw = width_, rh = height_;
+        if (active_rt_ != 0 && active_rt_ < textures_.size() && textures_[active_rt_].alive) {
+            rw = textures_[active_rt_].width;
+            rh = textures_[active_rt_].height;
+        }
+        slot_pass_count_[frame_slot_] = 1u;
+        slot_passes_[frame_slot_][0] = GpuPassMeta{active_rt_, rw, rh, 0u, 0u, 0u, 0u};
+#endif
+        cur_cmdbuf().reportCounter(DkCounter_TimestampPipelineTop, qbase);
+    }
+    bind_frame_base_state();
+    bind_active_render_target();
+    rt_dirty_ = false;
+    if (has_custom_vp_) {
+        apply_active_viewport_scissor();
+    }
+}
+
+void Deko3dBackend::flush_cmdbuf_mid_frame() {
+    if (!initialized_ || !in_frame_) return;
+    ++stat_mid_flush_;
+    cur_cmdbuf().tiledCacheOp(DkTiledCacheOp_Flush);
+    cur_cmdbuf().barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    queue_.submitCommands(cur_cmdbuf().finishList());
+    wait_all_idle();
+    cur_cmdbuf().clear();
+    slot_epochs_[frame_slot_] = epoch_;
+    bind_frame_base_state();
+    bind_active_render_target();
+    rt_dirty_ = false;
+    if (has_custom_vp_) {
+        apply_active_viewport_scissor();
+    }
+}
+
+uint32_t Deko3dBackend::ring_alloc(size_t size) {
+    if (size == 0 || size > kDynamicRingSize) return UINT32_MAX;
+    uint32_t off = align_up(dynamic_ring_cursors_[frame_slot_], 256u);
+    if (off + size > kDynamicRingSize) {
+        if (in_frame_) {
+            flush_cmdbuf_mid_frame();
+        } else {
+            wait_all_idle();
+        }
+        off = 0;
+    }
+    dynamic_ring_cursors_[frame_slot_] = off + static_cast<uint32_t>(size);
+    return off;
+}
+
+void Deko3dBackend::upload_texture_to_image(const DkTex& tex, const void* data, size_t size) {
+    if (!initialized_ || !data || tex.width == 0 || tex.height == 0) return;
+    const bool is_bcn = (tex.fmt == TextureFormat::DXT1 || tex.fmt == TextureFormat::DXT3 || tex.fmt == TextureFormat::DXT5);
+    const size_t expected_bytes = is_bcn
+        ? (static_cast<size_t>((tex.width + 3u) / 4u) * ((tex.height + 3u) / 4u) * (tex.fmt == TextureFormat::DXT1 ? 8u : 16u))
+        : (static_cast<size_t>(tex.width) * tex.height * 4u);
+    const size_t base_bytes = std::min(size, expected_bytes);
+    if (base_bytes == 0 || base_bytes > kStagingPoolSize) return;
+    const uint32_t eff_mips = (!is_bcn && base_bytes == expected_bytes && tex.mip_levels > 1u) ? tex.mip_levels : 1u;
+
+    auto emit_hw_mips = [&](dk::CmdBuf& cb) {
+        if (eff_mips <= 1u) return;
+        cb.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        uint32_t pw = tex.width, ph = tex.height;
+        for (uint32_t lvl = 1u; lvl < eff_mips; ++lvl) {
+            const uint32_t nw = std::max(1u, pw >> 1);
+            const uint32_t nh = std::max(1u, ph >> 1);
+            dk::ImageView src_view{tex.image};
+            src_view.setMipLevels(static_cast<uint8_t>(lvl - 1u), 1u);
+            dk::ImageView dst_view{tex.image};
+            dst_view.setMipLevels(static_cast<uint8_t>(lvl), 1u);
+            cb.blitImage(src_view, DkImageRect{0, 0, 0, pw, ph, 1},
+                         dst_view, DkImageRect{0, 0, 0, nw, nh, 1}, DkBlitFlag_FilterLinear);
+            cb.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            pw = nw;
+            ph = nh;
+        }
+    };
+
+    if (in_frame_) {
+        uint32_t off = align_up(staging_cursors_[frame_slot_], 256u);
+        if (off + base_bytes > kStagingPoolSize) {
+            flush_cmdbuf_mid_frame();
+            off = 0;
+        }
+        std::memcpy(static_cast<uint8_t*>(staging_memblocks_[frame_slot_].getCpuAddr()) + off, data, base_bytes);
+        staging_cursors_[frame_slot_] = off + static_cast<uint32_t>(base_bytes);
+        dk::ImageView view{tex.image};
+        view.setMipLevels(0u, 1u);
+        const DkCopyBuf src{staging_memblocks_[frame_slot_].getGpuAddr() + off, 0, 0};
+        cur_cmdbuf().copyBufferToImage(src, view, DkImageRect{0, 0, 0, tex.width, tex.height, 1});
+        emit_hw_mips(cur_cmdbuf());
+        cur_cmdbuf().barrier(DkBarrier_None, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        return;
+    }
+
+    if (!upload_batch_open_) {
+        wait_all_idle();
+        upload_cmdbuf_.clear();
+        upload_staging_cursor_ = 0;
+        upload_batch_open_ = true;
+    }
+    uint32_t stg_off = align_up(upload_staging_cursor_, 256u);
+    if (stg_off + base_bytes > kStagingPoolSize) {
+        flush_upload_batch();
+        upload_cmdbuf_.clear();
+        upload_staging_cursor_ = 0;
+        upload_batch_open_ = true;
+        stg_off = 0;
+    }
+    std::memcpy(static_cast<uint8_t*>(staging_memblocks_[0].getCpuAddr()) + stg_off, data, base_bytes);
+    upload_staging_cursor_ = stg_off + static_cast<uint32_t>(base_bytes);
+    dk::ImageView view{tex.image};
+    view.setMipLevels(0u, 1u);
+    const DkCopyBuf src{staging_memblocks_[0].getGpuAddr() + stg_off, 0, 0};
+    upload_cmdbuf_.copyBufferToImage(src, view, DkImageRect{0, 0, 0, tex.width, tex.height, 1});
+    emit_hw_mips(upload_cmdbuf_);
+    images_dirty_ = true;
+}
+
+void Deko3dBackend::bind_frame_base_state() {
+    auto& cb = cur_cmdbuf();
+    cb.bindImageDescriptorSet(desc_memblock_.getGpuAddr(), kMaxTextures);
+    cb.bindSamplerDescriptorSet(desc_memblock_.getGpuAddr() + sampler_set_offset_, kMaxSamplers);
+    cb.barrier(DkBarrier_None, DkInvalidateFlags_L2Cache);
+    cb.setTileSize(64, 64);
+    cb.tiledCacheOp(DkTiledCacheOp_Enable);
+    vs_ubo_dirty_ = true;
+    ps_ubo_dirty_ = true;
+
+    dk::RasterizerState rs;
+    rs.setFrontFace(DkFrontFace_CW);
+    rs.setCullMode(current_cull_mode_ == 1u ? DkFace_None
+                                            : (current_cull_mode_ == 2u ? DkFace_Front : DkFace_Back));
+    cb.bindRasterizerState(rs);
+    cmd_cull_mode_ = current_cull_mode_;
+
+    dk::ColorWriteState cws;
+    cb.bindColorWriteState(cws);
+
+    const bool eff_blend = current_blend_.enabled &&
+        !(current_blend_.src_factor == 2u && current_blend_.dst_factor == 1u && current_blend_.op <= 1u);
+    dk::ColorState cs;
+    cs.setBlendEnable(0, eff_blend);
+    cb.bindColorState(cs);
+    cmd_blend_enabled_ = eff_blend;
+    dk::BlendState bs;
+    bs.srcColorBlendFactor = map_d3d_blend(current_blend_.src_factor);
+    bs.dstColorBlendFactor = map_d3d_blend(current_blend_.dst_factor);
+    bs.srcAlphaBlendFactor = map_d3d_blend(current_blend_.src_factor);
+    bs.dstAlphaBlendFactor = map_d3d_blend(current_blend_.dst_factor);
+    bs.colorBlendOp = map_d3d_blend_op(current_blend_.op);
+    bs.alphaBlendOp = map_d3d_blend_op(current_blend_.op);
+    cb.bindBlendStates(0, {bs});
+    cmd_blend_ = current_blend_;
+    cmd_blend_valid_ = true;
+
+    dk::DepthStencilState ds;
+    ds.setDepthTestEnable(current_depth_.test_enabled);
+    ds.setDepthWriteEnable(current_depth_.write_enabled);
+    ds.setDepthCompareOp(map_d3d_cmp(current_depth_.compare_func));
+    cb.bindDepthStencilState(ds);
+    cmd_depth_ = current_depth_;
+    cmd_depth_valid_ = true;
+
+    cmd_shader_key_ = 0;
+    cmd_vtx_layout_ = UINT32_MAX;
+    cmd_tex_valid_ = false;
+    sync_bound_shaders();
 }
 
 void Deko3dBackend::bind_active_render_target() {
-    if (!initialized_ || !in_frame_ || current_slot_ < 0) return;
-    if (active_rt_ != 0) {
-        auto it = textures_.find(active_rt_);
-        if (it != textures_.end() && it->second.render_target) {
-            dk::ImageView color_target{it->second.image};
-            cmdbuf_.bindRenderTargets(&color_target, nullptr);
-            const DkViewport vp{0.0f, 0.0f, static_cast<float>(it->second.width), static_cast<float>(it->second.height), 0.0f, 1.0f};
-            const DkScissor sc{0, 0, it->second.width, it->second.height};
-            cmdbuf_.setViewports(0, {vp});
-            cmdbuf_.setScissors(0, {sc});
-            return;
+    if (!initialized_ || !in_frame_) return;
+    auto& cb = cur_cmdbuf();
+
+    auto resolve_shared_depth = [&](uint32_t cw, uint32_t ch) -> const dk::Image* {
+        if (active_ds_ == UINT32_MAX) return nullptr;
+        if (active_ds_ != 0 && active_ds_ < textures_.size() && textures_[active_ds_].alive &&
+            textures_[active_ds_].has_depth &&
+            textures_[active_ds_].width >= cw && textures_[active_ds_].height >= ch) {
+            return &textures_[active_ds_].depth_image;
         }
+        return nullptr;
+    };
+
+    if (active_rt_ != 0 && active_rt_ < textures_.size() &&
+        textures_[active_rt_].alive && textures_[active_rt_].render_target && !textures_[active_rt_].is_depth_only) {
+        const DkTex& rt = textures_[active_rt_];
+        dk::ImageView color_target{rt.image};
+        const dk::Image* dimg = nullptr;
+        if (active_ds_ == UINT32_MAX) {
+            dimg = nullptr;
+        } else if (const dk::Image* shared = resolve_shared_depth(rt.width, rt.height)) {
+            dimg = shared;
+        } else if (rt.has_depth) {
+            dimg = &rt.depth_image;
+        }
+        if (dimg) {
+            dk::ImageView depth_target{*dimg};
+            cb.bindRenderTargets(&color_target, &depth_target);
+        } else {
+            cb.bindRenderTargets(&color_target, nullptr);
+        }
+        const DkViewport vp{0.0f, 0.0f, static_cast<float>(rt.width), static_cast<float>(rt.height), 0.0f, 1.0f};
+        const DkScissor sc{0, 0, rt.width, rt.height};
+        cb.setViewports(0, {vp});
+        cb.setScissors(0, {sc});
+        return;
     }
-    dk::ImageView color_target{framebuffers_[current_slot_]};
-    dk::ImageView depth_target{depth_buffer_};
-    cmdbuf_.bindRenderTargets(&color_target, &depth_target);
+
+    dk::ImageView color_target{virtual_fb_};
+    const dk::Image* dimg = (active_ds_ == UINT32_MAX) ? nullptr
+                                                       : (resolve_shared_depth(width_, height_) ? resolve_shared_depth(width_, height_) : &depth_buffer_);
+    if (dimg) {
+        dk::ImageView depth_target{*dimg};
+        cb.bindRenderTargets(&color_target, &depth_target);
+    } else {
+        cb.bindRenderTargets(&color_target, nullptr);
+    }
     const DkViewport vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
     const DkScissor sc{0, 0, width_, height_};
-    cmdbuf_.setViewports(0, {vp});
-    cmdbuf_.setScissors(0, {sc});
+    cb.setViewports(0, {vp});
+    cb.setScissors(0, {sc});
+}
+
+void Deko3dBackend::apply_active_viewport_scissor() {
+    auto& cb = cur_cmdbuf();
+    uint32_t rw = width_, rh = height_;
+    if (active_rt_ != 0 && active_rt_ < textures_.size() &&
+        textures_[active_rt_].alive && textures_[active_rt_].render_target && !textures_[active_rt_].is_depth_only) {
+        rw = textures_[active_rt_].width;
+        rh = textures_[active_rt_].height;
+    }
+    if (has_custom_vp_) {
+        const DkViewport dkvp{current_vp_.x, current_vp_.y, current_vp_.width, current_vp_.height,
+                              current_vp_.min_depth, current_vp_.max_depth};
+        const uint32_t sx = current_vp_.x > 0.0f ? static_cast<uint32_t>(current_vp_.x) : 0u;
+        const uint32_t sy = current_vp_.y > 0.0f ? static_cast<uint32_t>(current_vp_.y) : 0u;
+        const uint32_t sw = current_vp_.width > 0.0f ? static_cast<uint32_t>(current_vp_.width) : 0u;
+        const uint32_t sh = current_vp_.height > 0.0f ? static_cast<uint32_t>(current_vp_.height) : 0u;
+        const uint32_t cx = std::min(sx, rw);
+        const uint32_t cy = std::min(sy, rh);
+        const uint32_t cw = std::min(sw, rw - cx);
+        const uint32_t ch = std::min(sh, rh - cy);
+        cb.setViewports(0, {dkvp});
+        cb.setScissors(0, {DkScissor{cx, cy, cw, ch}});
+    } else {
+        cb.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f}});
+        cb.setScissors(0, {DkScissor{0, 0, rw, rh}});
+    }
+}
+
+void Deko3dBackend::flush_render_target() {
+    if (!rt_dirty_ || !in_frame_) return;
+    rt_dirty_ = false;
+    ++stat_rtsw_;
+    {
+        uint32_t rw = width_, rh = height_;
+        if (active_rt_ != 0 && active_rt_ < textures_.size() && textures_[active_rt_].alive) {
+            rw = textures_[active_rt_].width;
+            rh = textures_[active_rt_].height;
+        }
+        zweinx::runtime::prof::record_rt_switch(active_rt_, rw, rh, active_ds_, has_custom_vp_);
+    }
+    cur_cmdbuf().tiledCacheOp(DkTiledCacheOp_Flush);
+    cur_cmdbuf().barrier(DkBarrier_Fragments, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+#ifdef ZWEINX_PROFILE_RECOMP
+    {
+        uint32_t& pcnt = slot_pass_count_[frame_slot_];
+        if (pcnt < kMaxGpuPasses) {
+            const DkGpuAddr qbase = query_memblock_.getGpuAddr() + frame_slot_ * (kMaxGpuPasses + 2u) * 16u;
+            cur_cmdbuf().reportCounter(DkCounter_Timestamp, qbase + pcnt * 16u);
+            uint32_t rw = width_, rh = height_;
+            if (active_rt_ != 0 && active_rt_ < textures_.size() && textures_[active_rt_].alive) {
+                rw = textures_[active_rt_].width;
+                rh = textures_[active_rt_].height;
+            }
+            slot_passes_[frame_slot_][pcnt] = GpuPassMeta{active_rt_, rw, rh, 0u, 0u, 0u, 0u};
+            ++pcnt;
+        }
+    }
+#endif
+    bind_active_render_target();
+    if (has_custom_vp_) {
+        apply_active_viewport_scissor();
+    }
 }
 
 bool Deko3dBackend::init(uint32_t width, uint32_t height) {
@@ -136,18 +618,23 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
     std::fflush(stdout);
 
     device_ = dk::DeviceMaker{}
-        .setFlags(DkDeviceFlags_DepthMinusOneToOne | DkDeviceFlags_OriginLowerLeft)
+        .setFlags(DkDeviceFlags_DepthMinusOneToOne | DkDeviceFlags_OriginUpperLeft)
         .create();
     queue_ = dk::QueueMaker{device_}.setFlags(DkQueueFlags_Graphics).create();
-    std::printf("[Deko3d] device+queue ok\n");
-    std::fflush(stdout);
 
     dk::ImageLayout fb_layout;
     dk::ImageLayoutMaker{device_}
-        .setFlags(DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_HwCompression)
+        .setFlags(DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine | DkImageFlags_HwCompression)
         .setFormat(DkImageFormat_RGBA8_Unorm)
         .setDimensions(width_, height_)
         .initialize(fb_layout);
+
+    dk::ImageLayout vfb_layout;
+    dk::ImageLayoutMaker{device_}
+        .setFlags(DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine | DkImageFlags_HwCompression)
+        .setFormat(DkImageFormat_RGBA8_Unorm)
+        .setDimensions(width_, height_)
+        .initialize(vfb_layout);
 
     dk::ImageLayout depth_layout;
     dk::ImageLayoutMaker{device_}
@@ -157,8 +644,9 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
         .initialize(depth_layout);
 
     const uint32_t fb_size = align_up(static_cast<uint32_t>(fb_layout.getSize()), DK_MEMBLOCK_ALIGNMENT);
+    const uint32_t vfb_size = align_up(static_cast<uint32_t>(vfb_layout.getSize()), DK_MEMBLOCK_ALIGNMENT);
     const uint32_t depth_size = align_up(static_cast<uint32_t>(depth_layout.getSize()), DK_MEMBLOCK_ALIGNMENT);
-    fb_memblock_ = dk::MemBlockMaker{device_, kNumFramebuffers * fb_size + depth_size}
+    fb_memblock_ = dk::MemBlockMaker{device_, kNumFramebuffers * fb_size + vfb_size + depth_size}
         .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
         .create();
 
@@ -167,16 +655,16 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
         framebuffers_[i].initialize(fb_layout, fb_memblock_, i * fb_size);
         swap_imgs[i] = &framebuffers_[i];
     }
-    depth_buffer_.initialize(depth_layout, fb_memblock_, kNumFramebuffers * fb_size);
+    virtual_fb_.initialize(vfb_layout, fb_memblock_, kNumFramebuffers * fb_size);
+    depth_buffer_.initialize(depth_layout, fb_memblock_, kNumFramebuffers * fb_size + vfb_size);
 
     swapchain_ = dk::SwapchainMaker{device_, nwindowGetDefault(), swap_imgs}.create();
 
     tex_memblock_ = dk::MemBlockMaker{device_, kTexPoolSize}
         .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
         .create();
-    staging_memblock_ = dk::MemBlockMaker{device_, kStagingPoolSize}
-        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
-        .create();
+    tex_pool_.reset(kTexPoolSize);
+
     code_memblock_ = dk::MemBlockMaker{device_, kCodePoolSize}
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code)
         .create();
@@ -185,41 +673,90 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
     const uint32_t samp_desc_bytes = kMaxSamplers * sizeof(DkSamplerDescriptor);
     sampler_set_offset_ = img_desc_bytes;
     desc_memblock_ = dk::MemBlockMaker{device_, align_up(img_desc_bytes + samp_desc_bytes, DK_MEMBLOCK_ALIGNMENT)}
-        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
+        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached)
         .create();
 
-    ubo_memblock_ = dk::MemBlockMaker{device_, kUboPoolSize}
-        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
+    query_memblock_ = dk::MemBlockMaker{device_, DK_MEMBLOCK_ALIGNMENT}
+        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached)
         .create();
-
-    cmdbuf_memblock_ = dk::MemBlockMaker{device_, kCmdBufSize}
-        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
-        .create();
-    cmdbuf_ = dk::CmdBufMaker{device_}.create();
-    cmdbuf_.addMemory(cmdbuf_memblock_, 0, kCmdBufSize);
+    std::memset(query_memblock_.getCpuAddr(), 0, DK_MEMBLOCK_ALIGNMENT);
 
     upload_cmd_memblock_ = dk::MemBlockMaker{device_, kUploadCmdSize}
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
         .create();
-    upload_cmdbuf_ = dk::CmdBufMaker{device_}.create();
+    upload_cb_ctx_ = CmdBufOverflowCtx{this, -1};
+    upload_cmdbuf_ = dk::CmdBufMaker{device_}
+        .setUserData(&upload_cb_ctx_)
+        .setCbAddMem(&Deko3dBackend::on_cmdbuf_add_mem)
+        .create();
     upload_cmdbuf_.addMemory(upload_cmd_memblock_, 0, kUploadCmdSize);
 
+    // GpuCached vertex/index pools exploit Tegra X1 L2 cache; CPU writes set buf_cache_dirty_ to invalidate L2.
     data_memblock_ = dk::MemBlockMaker{device_, kDataPoolSize}
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
         .create();
-    dynamic_ring_memblock_ = dk::MemBlockMaker{device_, kDynamicRingSize}
-        .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
-        .create();
+    data_pool_.reset(kDataPoolSize);
 
-    // Default linear + clamp sampler at slot 0.
+    for (uint32_t i = 0; i < kMaxInFlight; ++i) {
+        cmdbuf_memblocks_[i] = dk::MemBlockMaker{device_, kCmdBufSize}
+            .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
+            .create();
+        cmdbuf_cb_ctx_[i] = CmdBufOverflowCtx{this, static_cast<int>(i)};
+        cmdbufs_[i] = dk::CmdBufMaker{device_}
+            .setUserData(&cmdbuf_cb_ctx_[i])
+            .setCbAddMem(&Deko3dBackend::on_cmdbuf_add_mem)
+            .create();
+        cmdbufs_[i].addMemory(cmdbuf_memblocks_[i], 0, kCmdBufSize);
+
+        // Per-slot UBO ring eliminates per-draw pushConstants Maxwell WFI stalls.
+        ubo_ring_memblocks_[i] = dk::MemBlockMaker{device_, kUboRingSize}
+            .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
+            .create();
+        ubo_ring_cursors_[i] = 0;
+
+        // GpuUncached dynamic ring avoids per-draw L2 cache invalidation barriers on Tegra X1.
+        dynamic_ring_memblocks_[i] = dk::MemBlockMaker{device_, kDynamicRingSize}
+            .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached)
+            .create();
+        staging_memblocks_[i] = dk::MemBlockMaker{device_, kStagingPoolSize}
+            .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached)
+            .create();
+        frame_submitted_[i] = false;
+        slot_has_gpu_query_[i] = false;
+        slot_epochs_[i] = 0;
+        dynamic_ring_cursors_[i] = 0;
+        staging_cursors_[i] = 0;
+    }
+
+    // Four linear samplers matching D3D9 ADDRESSU/ADDRESSV wrap vs clamp combinations.
     auto* samp_descs = reinterpret_cast<dk::SamplerDescriptor*>(
         static_cast<uint8_t*>(desc_memblock_.getCpuAddr()) + sampler_set_offset_);
-    dk::Sampler default_sampler;
-    default_sampler.setFilter(DkFilter_Linear, DkFilter_Linear);
-    default_sampler.setWrapMode(DkWrapMode_ClampToEdge, DkWrapMode_ClampToEdge, DkWrapMode_ClampToEdge);
-    samp_descs[0].initialize(default_sampler);
+    for (uint32_t si = 0; si < 4u; ++si) {
+        dk::Sampler s;
+        s.setFilter(DkFilter_Linear, DkFilter_Linear, DkMipFilter_Nearest);
+        s.setLodBias(-0.5f);
+        s.setWrapMode((si & 1u) ? DkWrapMode_ClampToEdge : DkWrapMode_Repeat,
+                      (si & 2u) ? DkWrapMode_ClampToEdge : DkWrapMode_Repeat,
+                      DkWrapMode_Repeat);
+        samp_descs[si].initialize(s);
+    }
 
     initialized_ = true;
+    mark_all_consts_dirty();
+
+    // Clear persistent virtual backbuffer once before first frame.
+    upload_cmdbuf_.clear();
+    dk::ImageView vfb_view{virtual_fb_};
+    dk::ImageView db_view{depth_buffer_};
+    upload_cmdbuf_.bindRenderTargets(&vfb_view, &db_view);
+    upload_cmdbuf_.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f}});
+    upload_cmdbuf_.setScissors(0, {DkScissor{0, 0, width_, height_}});
+    upload_cmdbuf_.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+    upload_cmdbuf_.clearDepthStencil(true, 1.0f, 0xffu, 0u);
+    upload_cmdbuf_.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    queue_.submitCommands(upload_cmdbuf_.finishList());
+    queue_.waitIdle();
+    reset_cmdbuf_if_overflowed(-1);
 
     // 1x1 opaque white fallback texture at image descriptor slot 0.
     dk::ImageLayout white_layout;
@@ -228,21 +765,93 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
         .setFormat(DkImageFormat_RGBA8_Unorm)
         .setDimensions(1, 1)
         .initialize(white_layout);
-    const uint32_t white_off = align_up(tex_cursor_, static_cast<uint32_t>(white_layout.getAlignment()));
+    const uint32_t white_off = tex_pool_.alloc(static_cast<uint32_t>(white_layout.getSize()),
+                                               static_cast<uint32_t>(white_layout.getAlignment()));
     white_image_.initialize(white_layout, tex_memblock_, white_off);
-    tex_cursor_ = white_off + static_cast<uint32_t>(white_layout.getSize());
     auto* img_descs = reinterpret_cast<dk::ImageDescriptor*>(desc_memblock_.getCpuAddr());
     img_descs[0].initialize(dk::ImageView{white_image_});
     const uint32_t white_px = 0xffffffffu;
-    upload_rgba_to_image(white_image_, 1, 1, &white_px, 4);
+    std::memcpy(staging_memblocks_[0].getCpuAddr(), &white_px, 4u);
+    upload_cmdbuf_.clear();
+    upload_cmdbuf_.copyBufferToImage(DkCopyBuf{staging_memblocks_[0].getGpuAddr(), 0, 0},
+                                     dk::ImageView{white_image_}, DkImageRect{0, 0, 0, 1, 1, 1});
+    upload_cmdbuf_.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    queue_.submitCommands(upload_cmdbuf_.finishList());
+    queue_.waitIdle();
+    reset_cmdbuf_if_overflowed(-1);
 
     // Load precompiled default UI/2D shaders from romfs or SD.
     const bool vs_ok = load_dksh_file("romfs:/shaders/default_ui_vsh.dksh", default_vs_) ||
                        load_dksh_file("sdmc:/switch/ZweiNX/shaders/default_ui_vsh.dksh", default_vs_);
     const bool fs_ok = load_dksh_file("romfs:/shaders/default_ui_fsh.dksh", default_fs_) ||
                        load_dksh_file("sdmc:/switch/ZweiNX/shaders/default_ui_fsh.dksh", default_fs_);
+    default_ui_opaque_loaded_ = load_dksh_file("romfs:/shaders/default_ui_opaque_fsh.dksh", default_ui_opaque_fs_) ||
+                                load_dksh_file("sdmc:/switch/ZweiNX/shaders/default_ui_opaque_fsh.dksh", default_ui_opaque_fs_);
+    default_ui_fast_opaque_loaded_ = load_dksh_file("romfs:/shaders/default_ui_fast_opaque_fsh.dksh", default_ui_fast_opaque_fs_) ||
+                                     load_dksh_file("sdmc:/switch/ZweiNX/shaders/default_ui_fast_opaque_fsh.dksh", default_ui_fast_opaque_fs_);
+    mesh_ff_loaded_ = load_dksh_file("romfs:/shaders/mesh_ff_fsh.dksh", mesh_ff_fs_) ||
+                      load_dksh_file("sdmc:/switch/ZweiNX/shaders/mesh_ff_fsh.dksh", mesh_ff_fs_);
+    mesh_ff_opaque_loaded_ = load_dksh_file("romfs:/shaders/mesh_ff_opaque_fsh.dksh", mesh_ff_opaque_fs_) ||
+                             load_dksh_file("sdmc:/switch/ZweiNX/shaders/mesh_ff_opaque_fsh.dksh", mesh_ff_opaque_fs_);
+    mesh_ff_fast_opaque_loaded_ = load_dksh_file("romfs:/shaders/mesh_ff_fast_opaque_fsh.dksh", mesh_ff_fast_opaque_fs_) ||
+                                  load_dksh_file("sdmc:/switch/ZweiNX/shaders/mesh_ff_fast_opaque_fsh.dksh", mesh_ff_fast_opaque_fs_);
+    mesh_ff_fast_fog_opaque_loaded_ = load_dksh_file("romfs:/shaders/mesh_ff_fast_fog_opaque_fsh.dksh", mesh_ff_fast_fog_opaque_fs_) ||
+                                      load_dksh_file("sdmc:/switch/ZweiNX/shaders/mesh_ff_fast_fog_opaque_fsh.dksh", mesh_ff_fast_fog_opaque_fs_);
+    mesh_ff_fast_spec_opaque_loaded_ = load_dksh_file("romfs:/shaders/mesh_ff_fast_spec_opaque_fsh.dksh", mesh_ff_fast_spec_opaque_fs_) ||
+                                       load_dksh_file("sdmc:/switch/ZweiNX/shaders/mesh_ff_fast_spec_opaque_fsh.dksh", mesh_ff_fast_spec_opaque_fs_);
+    mesh_ff_fast_specfog_opaque_loaded_ = load_dksh_file("romfs:/shaders/mesh_ff_fast_specfog_opaque_fsh.dksh", mesh_ff_fast_specfog_opaque_fs_) ||
+                                          load_dksh_file("sdmc:/switch/ZweiNX/shaders/mesh_ff_fast_specfog_opaque_fsh.dksh", mesh_ff_fast_specfog_opaque_fs_);
+    mesh_ff_fast_cutout_loaded_ = load_dksh_file("romfs:/shaders/mesh_ff_fast_cutout_fsh.dksh", mesh_ff_fast_cutout_fs_) ||
+                                  load_dksh_file("sdmc:/switch/ZweiNX/shaders/mesh_ff_fast_cutout_fsh.dksh", mesh_ff_fast_cutout_fs_);
+    quad_4uv_loaded_ = load_dksh_file("romfs:/shaders/quad_4uv_vsh.dksh", quad_4uv_vs_) ||
+                       load_dksh_file("sdmc:/switch/ZweiNX/shaders/quad_4uv_vsh.dksh", quad_4uv_vs_);
     default_shaders_loaded_ = vs_ok && fs_ok;
-    std::printf("[Deko3d] init complete | vs_ok=%d fs_ok=%d\n", vs_ok ? 1 : 0, fs_ok ? 1 : 0);
+
+    buffers_.clear();
+    buffers_.emplace_back(); // slot 0 sentinel
+    free_buf_handles_.clear();
+    textures_.clear();
+    textures_.emplace_back(); // slot 0 sentinel
+    free_tex_handles_.clear();
+    shader_loaded_.fill(false);
+
+    // Preload all 73 extracted game shaders before the first GPU submission so code_memblock_ stays coherent.
+    uint32_t preloaded = 0;
+    for (size_t i = 0; i < zweinx::shaders::kEmbeddedShaderCount; ++i) {
+        const auto& e = zweinx::shaders::kEmbeddedShaders[i];
+        const char* suffix = e.is_vert ? "_vsh.dksh" : "_fsh.dksh";
+        dk::Shader sh{};
+        const std::string p1 = std::string("romfs:/shaders/") + e.stem + suffix;
+        const std::string p2 = std::string("sdmc:/switch/ZweiNX/shaders/") + e.stem + suffix;
+        if (e.id < loaded_shaders_.size() && (load_dksh_file(p1, sh) || load_dksh_file(p2, sh))) {
+            loaded_shaders_[e.id] = sh;
+            shader_loaded_[e.id] = true;
+            ++preloaded;
+        }
+    }
+    stat_window_tick_ = armGetSystemTick();
+    stat_frames_ = stat_draws_ = stat_rtsw_ = stat_tex_up_ = stat_read_tex_ = stat_mid_flush_ = 0;
+    stat_self_copy_ = stat_gpu_frames_ = stat_tris_ = 0;
+#ifdef ZWEINX_PROFILE_RECOMP
+    stat_opaque_draws_ = 0;
+    stat_af5_blend_ = stat_af5_arefhi_ = stat_af5_textrans_ = 0;
+    stat_zw0_ = stat_bl_noop_ = stat_fast_sh_ = 0;
+    std::memset(stat_afunc_hist_, 0, sizeof(stat_afunc_hist_));
+    std::memset(stat_cull_hist_, 0, sizeof(stat_cull_hist_));
+    last_pass_count_ = 0;
+    slot_pass_count_.fill(0);
+#endif
+    stat_buf_bytes_ = 0;
+    stat_gpu_ns_ = 0;
+    stat_wait_fence_ns_ = stat_wait_acq_ns_ = 0;
+    stat_d3d9_ns_ = 0;
+    self_copy_off_ = self_copy_size_ = self_copy_w_ = self_copy_h_ = self_copy_desc_slot_ = 0;
+    self_copy_opaque_ = false;
+    rt_dirty_ = false;
+    std::printf("[Deko3d] init complete | vs_ok=%d fs_ok=%d mesh_ff=%d opaque=%d/%d quad4uv=%d preloaded=%u/%zu\n",
+                vs_ok ? 1 : 0, fs_ok ? 1 : 0, mesh_ff_loaded_ ? 1 : 0,
+                mesh_ff_opaque_loaded_ ? 1 : 0, default_ui_opaque_loaded_ ? 1 : 0,
+                quad_4uv_loaded_ ? 1 : 0, preloaded, zweinx::shaders::kEmbeddedShaderCount);
     std::fflush(stdout);
 
     return true;
@@ -250,259 +859,1240 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
 
 void Deko3dBackend::shutdown() {
     if (!initialized_) return;
+    flush_upload_batch();
     queue_.waitIdle();
     swapchain_.destroy();
     upload_cmdbuf_.destroy();
-    cmdbuf_.destroy();
-    dynamic_ring_memblock_.destroy();
+    upload_cmd_overflow_.clear();
+    for (uint32_t i = 0; i < kMaxInFlight; ++i) {
+        cmdbufs_[i].destroy();
+        cmdbuf_overflow_[i].clear();
+        staging_memblocks_[i].destroy();
+        dynamic_ring_memblocks_[i].destroy();
+        ubo_ring_memblocks_[i].destroy();
+        cmdbuf_memblocks_[i].destroy();
+    }
     data_memblock_.destroy();
     upload_cmd_memblock_.destroy();
-    cmdbuf_memblock_.destroy();
-    ubo_memblock_.destroy();
+    query_memblock_.destroy();
     desc_memblock_.destroy();
     code_memblock_.destroy();
-    staging_memblock_.destroy();
     tex_memblock_.destroy();
     fb_memblock_.destroy();
     queue_.destroy();
     device_.destroy();
     buffers_.clear();
     textures_.clear();
+    self_copy_off_ = self_copy_size_ = self_copy_w_ = self_copy_h_ = self_copy_desc_slot_ = 0;
+    self_copy_opaque_ = false;
     initialized_ = false;
     in_frame_ = false;
+    rt_dirty_ = false;
 }
 
 void Deko3dBackend::begin_frame() {
     if (!initialized_) return;
     if (!in_frame_) {
-        current_slot_ = queue_.acquireImage(swapchain_);
-        cmdbuf_.clear();
-        dynamic_ring_cursor_ = 0;
-        in_frame_ = true;
-        cmdbuf_.bindImageDescriptorSet(desc_memblock_.getGpuAddr(), kMaxTextures);
-        cmdbuf_.bindSamplerDescriptorSet(desc_memblock_.getGpuAddr() + sampler_set_offset_, kMaxSamplers);
-        cmdbuf_.bindUniformBuffer(DkStage_Vertex, 0, ubo_memblock_.getGpuAddr(), kVsUboSize);
-        cmdbuf_.bindUniformBuffer(DkStage_Fragment, 0, ubo_memblock_.getGpuAddr() + kVsUboSize, kPsUboSize);
-        dk::RasterizerState rs;
-        rs.setCullMode(DkFace_None);
-        cmdbuf_.bindRasterizerState(rs);
-        dk::ColorWriteState cws;
-        cmdbuf_.bindColorWriteState(cws);
-        dk::ColorState cs;
-        cmdbuf_.bindColorState(cs);
-        dk::DepthStencilState ds;
-        ds.setDepthTestEnable(false);
-        ds.setDepthWriteEnable(false);
-        ds.setDepthCompareOp(DkCompareOp_Lequal);
-        cmdbuf_.bindDepthStencilState(ds);
-        if (default_shaders_loaded_) {
-            cmdbuf_.bindShaders(DkStageFlag_GraphicsMask, {&default_vs_, &default_fs_});
-        }
-        const std::array<DkVtxAttribState, 3> attribs{{
-            DkVtxAttribState{0, 0, 0, DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0},
-            DkVtxAttribState{0, 0, 12, DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0},
-            DkVtxAttribState{0, 0, 20, DkVtxAttribSize_4x32, DkVtxAttribType_Float, 0},
-        }};
-        cmdbuf_.bindVtxAttribState(attribs);
+        ensure_in_frame();
+        return;
     }
-    bind_active_render_target();
+    flush_render_target();
 }
 
 void Deko3dBackend::end_frame_and_present() {
-    if (!initialized_ || !in_frame_ || current_slot_ < 0) return;
-    cmdbuf_.barrier(DkBarrier_Fragments, 0);
-    queue_.submitCommands(cmdbuf_.finishList());
-    queue_.presentImage(swapchain_, current_slot_);
-    // Wait for GPU completion so dynamic_ring_memblock_ resets safely next frame.
-    queue_.waitIdle();
+    if (!initialized_) return;
+    ensure_in_frame();
+    auto& cb = cur_cmdbuf();
+    cb.tiledCacheOp(DkTiledCacheOp_Flush);
+    cb.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    const uint64_t acq_t0 = armGetSystemTick();
+    const int swap_slot = queue_.acquireImage(swapchain_);
+    stat_wait_acq_ns_ += armTicksToNs(armGetSystemTick() - acq_t0);
+    const DkImageRect full_rect{0, 0, 0, width_, height_, 1};
+    cb.copyImage(dk::ImageView{virtual_fb_}, full_rect, dk::ImageView{framebuffers_[swap_slot]}, full_rect);
+    cb.barrier(DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    {
+        const DkGpuAddr qbase = query_memblock_.getGpuAddr() + frame_slot_ * (kMaxGpuPasses + 2u) * 16u;
+#ifdef ZWEINX_PROFILE_RECOMP
+        const uint32_t pcnt = slot_pass_count_[frame_slot_];
+        if (pcnt > 0u && pcnt <= kMaxGpuPasses) {
+            cb.reportCounter(DkCounter_Timestamp, qbase + pcnt * 16u);
+            slot_has_gpu_query_[frame_slot_] = true;
+        }
+#else
+        cb.reportCounter(DkCounter_Timestamp, qbase + 16u);
+        slot_has_gpu_query_[frame_slot_] = true;
+#endif
+    }
+    cb.signalFence(frame_fences_[frame_slot_], false);
+    queue_.submitCommands(cb.finishList());
+    queue_.presentImage(swapchain_, swap_slot);
+    frame_submitted_[frame_slot_] = true;
+    slot_epochs_[frame_slot_] = epoch_;
+    ++epoch_;
+    in_frame_ = false;
+    rt_dirty_ = false;
+    frame_slot_ = (frame_slot_ + 1u) % kMaxInFlight;
+
     static uint32_t s_present_log = 0;
     ++s_present_log;
-    if (s_present_log <= 3u || (s_present_log % 300u) == 0u) {
-        std::printf("[Deko3d] presented frame #%u | texPool=%u MiB\n",
-                    s_present_log, tex_cursor_ / (1024u * 1024u));
+    ++stat_frames_;
+    const bool do_log = (s_present_log <= 3u || (s_present_log % 300u) == 0u);
+    const uint32_t draws_per_f_snapshot = stat_draws_ / std::max(stat_frames_, 1u);
+    if (do_log) {
+        const uint64_t now_tick = armGetSystemTick();
+        const double elapsed_ms = static_cast<double>(armTicksToNs(now_tick - stat_window_tick_)) * 1e-6;
+        const double elapsed_s = elapsed_ms * 1e-3;
+        const double fps = (elapsed_s > 0.001) ? (static_cast<double>(stat_frames_) / elapsed_s) : 0.0;
+        const uint32_t fdiv = std::max(stat_frames_, 1u);
+        const double wait_f_ms = (static_cast<double>(stat_wait_fence_ns_) * 1e-6) / static_cast<double>(fdiv);
+        const double wait_a_ms = (static_cast<double>(stat_wait_acq_ns_) * 1e-6) / static_cast<double>(fdiv);
+        const double wait_ms = wait_f_ms + wait_a_ms;
+        const double d3d9_ms = (static_cast<double>(stat_d3d9_ns_) * 1e-6) / static_cast<double>(fdiv);
+        const double total_ms = elapsed_ms / static_cast<double>(fdiv);
+        const double cpu_ms = std::max(0.0, total_ms - wait_ms);
+        const double gpu_ms = (stat_gpu_frames_ > 0u)
+                                  ? ((static_cast<double>(stat_gpu_ns_) * 1e-6) / static_cast<double>(stat_gpu_frames_))
+                                  : 0.0;
+        std::printf("[Deko3d] frame #%u | fps=%.1f (cpu=%.1fms gpu=%.1fms d3d9=%.1fms waitF=%.1fms waitA=%.1fms) | draws/f=%u tris/f=%u | selfCopy/f=%u | rtsw/f=%u | bufKB/f=%llu | texUp/f=%u | midFlush=%u | texPool=%u MiB | dataPool=%u MiB\n",
+                    s_present_log, fps, cpu_ms, gpu_ms, d3d9_ms, wait_f_ms, wait_a_ms,
+                    stat_draws_ / fdiv,
+                    stat_tris_ / fdiv,
+                    stat_self_copy_ / fdiv,
+                    stat_rtsw_ / fdiv,
+                    static_cast<unsigned long long>((stat_buf_bytes_ / fdiv) / 1024ull),
+                    stat_tex_up_ / fdiv,
+                    stat_mid_flush_,
+                    tex_pool_.used_bytes / (1024u * 1024u),
+                    data_pool_.used_bytes / (1024u * 1024u));
+#ifdef ZWEINX_PROFILE_RECOMP
+        if (last_pass_count_ > 0u) {
+            std::printf("[GPU-PASS] opq=%u af0=%u af5=%u(bl=%u ar=%u tt=%u zw0=%u bn=%u fast=%u c=%u/%u/%u) |",
+                        stat_opaque_draws_ / fdiv,
+                        stat_afunc_hist_[0] / fdiv, stat_afunc_hist_[5] / fdiv,
+                        stat_af5_blend_ / fdiv, stat_af5_arefhi_ / fdiv, stat_af5_textrans_ / fdiv,
+                        stat_zw0_ / fdiv, stat_bl_noop_ / fdiv, stat_fast_sh_ / fdiv,
+                        stat_cull_hist_[1] / fdiv, stat_cull_hist_[2] / fdiv, stat_cull_hist_[3] / fdiv);
+            for (uint32_t p = 0; p < last_pass_count_; ++p) {
+                const auto& m = last_passes_[p];
+                std::printf(" [%u:rt=%u(%ux%u vp=%ux%u) d=%u tri=%u %.2fms]",
+                            p, m.rt, m.rw, m.rh, m.vpw, m.vph, m.draws, m.tris, last_pass_ms_[p]);
+            }
+            std::printf("\n");
+        }
+#endif
         std::fflush(stdout);
+        stat_window_tick_ = now_tick;
+        stat_frames_ = stat_draws_ = stat_tris_ = stat_self_copy_ = stat_rtsw_ = stat_tex_up_ = stat_read_tex_ = stat_mid_flush_ = stat_gpu_frames_ = 0;
+#ifdef ZWEINX_PROFILE_RECOMP
+        stat_opaque_draws_ = 0;
+        stat_af5_blend_ = stat_af5_arefhi_ = stat_af5_textrans_ = 0;
+        stat_zw0_ = stat_bl_noop_ = stat_fast_sh_ = 0;
+        std::memset(stat_afunc_hist_, 0, sizeof(stat_afunc_hist_));
+        std::memset(stat_cull_hist_, 0, sizeof(stat_cull_hist_));
+#endif
+        stat_buf_bytes_ = 0;
+        stat_gpu_ns_ = 0;
+        stat_wait_fence_ns_ = stat_wait_acq_ns_ = 0;
+        stat_d3d9_ns_ = 0;
     }
-    current_slot_ = -1;
-    in_frame_ = false;
+    zweinx::runtime::prof::on_frame_end(s_present_log, draws_per_f_snapshot, do_log);
 }
 
 void Deko3dBackend::set_viewport(const Viewport& vp) {
-    if (!initialized_ || !in_frame_) return;
-    const DkViewport dkvp{vp.x, vp.y, vp.width, vp.height, vp.min_depth, vp.max_depth};
-    cmdbuf_.setViewports(0, {dkvp});
+    current_vp_ = vp;
+    has_custom_vp_ = true;
+    if (!initialized_ || !in_frame_ || rt_dirty_) return;
+    apply_active_viewport_scissor();
 }
 
 void Deko3dBackend::clear(uint32_t flags, uint32_t argb, float depth, uint8_t stencil) {
-    if (!initialized_ || !in_frame_) return;
+    if (!initialized_) return;
+    ensure_in_frame();
+    flush_render_target();
+    bool clamped_rt_clear = false;
+    uint32_t full_rw = width_, full_rh = height_;
+    if (!has_custom_vp_ && active_rt_ != 0 && active_rt_ < textures_.size() && textures_[active_rt_].alive &&
+        textures_[active_rt_].width > width_ && textures_[active_rt_].height > height_) {
+        full_rw = textures_[active_rt_].width;
+        full_rh = textures_[active_rt_].height;
+        cur_cmdbuf().setScissors(0, {DkScissor{0, 0, width_, height_}});
+        clamped_rt_clear = true;
+    }
     if (flags & 1u) {
         const float r = static_cast<float>((argb >> 16) & 0xffu) / 255.0f;
         const float g = static_cast<float>((argb >> 8) & 0xffu) / 255.0f;
         const float b = static_cast<float>(argb & 0xffu) / 255.0f;
         const float a = static_cast<float>((argb >> 24) & 0xffu) / 255.0f;
-        cmdbuf_.clearColor(0, DkColorMask_RGBA, r, g, b, a);
+        cur_cmdbuf().clearColor(0, DkColorMask_RGBA, r, g, b, a);
     }
-    if ((flags & 6u) && active_rt_ == 0) {
-        cmdbuf_.clearDepthStencil((flags & 2u) != 0, depth, (flags & 4u) ? 0xffu : 0u, stencil);
+    if (flags & 6u) {
+        cur_cmdbuf().clearDepthStencil((flags & 2u) != 0, depth, (flags & 4u) ? 0xffu : 0u, stencil);
+    }
+    if (clamped_rt_clear) {
+        cur_cmdbuf().setScissors(0, {DkScissor{0, 0, full_rw, full_rh}});
     }
 }
 
 BufferHandle Deko3dBackend::create_buffer(size_t size, bool dynamic, bool is_index) {
+    auto alloc_handle = [&]() -> uint32_t {
+        if (!free_buf_handles_.empty()) {
+            const uint32_t h = free_buf_handles_.back();
+            free_buf_handles_.pop_back();
+            return h;
+        }
+        const uint32_t h = static_cast<uint32_t>(buffers_.size());
+        buffers_.emplace_back();
+        return h;
+    };
     if (dynamic) {
-        const uint32_t h = next_handle_++;
-        buffers_[h] = DkBuf{0, size, true, is_index, 0, 0};
+        const uint32_t h = alloc_handle();
+        DkBuf& b = buffers_[h];
+        b = DkBuf{};
+        b.alive = true;
+        b.size = size;
+        b.dynamic = true;
+        b.is_index = is_index;
         return h;
     }
-    const uint32_t off = align_up(data_cursor_, 256u);
-    if (off + size > kDataPoolSize) return 0;
-    data_cursor_ = off + static_cast<uint32_t>(size);
-    const uint32_t h = next_handle_++;
-    buffers_[h] = DkBuf{off, size, false, is_index, off, size};
+    uint32_t off = data_pool_.alloc(static_cast<uint32_t>(size), 256u);
+    if (off == UINT32_MAX) {
+        wait_all_idle();
+        off = data_pool_.alloc(static_cast<uint32_t>(size), 256u);
+        if (off == UINT32_MAX) return 0;
+    }
+    const uint32_t h = alloc_handle();
+    DkBuf& b = buffers_[h];
+    b = DkBuf{};
+    b.alive = true;
+    b.offset = off;
+    b.size = size;
+    b.is_index = is_index;
+    b.active_offset = off;
+    b.active_size = size;
     return h;
 }
 
 void Deko3dBackend::update_buffer(BufferHandle h, size_t offset, const void* data, size_t size) {
-    auto it = buffers_.find(h);
-    if (it == buffers_.end() || !data || size == 0) return;
-    if (it->second.dynamic) {
-        const uint32_t ring_off = align_up(dynamic_ring_cursor_, 256u);
-        if (ring_off + size > kDynamicRingSize) return;
-        auto* dst = static_cast<uint8_t*>(dynamic_ring_memblock_.getCpuAddr()) + ring_off;
-        std::memcpy(dst, data, size);
-        it->second.active_offset = ring_off;
-        it->second.active_size = size;
-        dynamic_ring_cursor_ = ring_off + static_cast<uint32_t>(size);
+    if (h == 0 || h >= buffers_.size() || !buffers_[h].alive || !data || size == 0) return;
+    DkBuf& b = buffers_[h];
+    stat_buf_bytes_ += size;
+    if (b.dynamic) {
+        ensure_in_frame();
+        const uint32_t off = ring_alloc(size);
+        if (off == UINT32_MAX) return;
+        auto* ring_cpu = static_cast<uint8_t*>(dynamic_ring_memblocks_[frame_slot_].getCpuAddr());
+        std::memcpy(ring_cpu + off, data, size);
+        b.active_offset = off;
+        b.active_size = size;
+        b.active_ring_slot = frame_slot_;
         return;
     }
-    if (offset + size > it->second.size) return;
-    auto* dst = static_cast<uint8_t*>(data_memblock_.getCpuAddr()) + it->second.offset + offset;
-    std::memcpy(dst, data, size);
+    if (offset + size > b.size) return;
+    b.v2_alpha_scanned = false;
+    b.all_v2_alpha_one = false;
+    const bool need_rename = (b.used_epoch > completed_epoch_) || (b.active_in_ring && b.active_ring_slot != frame_slot_);
+    if (need_rename) {
+        if (b.shadow.size() != b.size) {
+            b.shadow.resize(b.size);
+            if (b.active_in_ring) {
+                std::memcpy(b.shadow.data(),
+                            static_cast<const uint8_t*>(dynamic_ring_memblocks_[b.active_ring_slot].getCpuAddr()) + b.active_offset,
+                            b.size);
+            } else {
+                std::memcpy(b.shadow.data(),
+                            static_cast<const uint8_t*>(data_memblock_.getCpuAddr()) + b.offset,
+                            b.size);
+            }
+        }
+        std::memcpy(b.shadow.data() + offset, data, size);
+        ensure_in_frame();
+        const uint32_t off = ring_alloc(b.size);
+        if (off != UINT32_MAX) {
+            auto* ring_cpu = static_cast<uint8_t*>(dynamic_ring_memblocks_[frame_slot_].getCpuAddr());
+            std::memcpy(ring_cpu + off, b.shadow.data(), b.size);
+            if (!b.active_in_ring || b.active_ring_slot != frame_slot_) {
+                slot_renamed_[frame_slot_].push_back(h);
+            }
+            b.active_in_ring = true;
+            b.active_ring_slot = frame_slot_;
+            b.active_offset = off;
+            b.used_epoch = 0;
+            return;
+        }
+    }
+    if (b.active_in_ring && b.active_ring_slot == frame_slot_) {
+        if (!b.shadow.empty()) std::memcpy(b.shadow.data() + offset, data, size);
+        auto* ring_cpu = static_cast<uint8_t*>(dynamic_ring_memblocks_[frame_slot_].getCpuAddr());
+        std::memcpy(ring_cpu + b.active_offset + offset, data, size);
+    } else {
+        b.active_in_ring = false;
+        if (!b.shadow.empty()) {
+            b.shadow.clear();
+            b.shadow.shrink_to_fit();
+        }
+        std::memcpy(static_cast<uint8_t*>(data_memblock_.getCpuAddr()) + b.offset + offset, data, size);
+        buf_cache_dirty_ = true;
+    }
 }
 
 void Deko3dBackend::destroy_buffer(BufferHandle h) {
-    buffers_.erase(h);
+    if (h == 0 || h >= buffers_.size() || !buffers_[h].alive) return;
+    DkBuf& b = buffers_[h];
+    if (!b.dynamic && b.size > 0) {
+        RetiredResource r{};
+        r.is_tex = false;
+        r.off0 = b.offset;
+        r.sz0 = static_cast<uint32_t>(b.size);
+        retire_queues_[frame_slot_].push_back(r);
+    }
+    b.shadow.clear();
+    b.shadow.shrink_to_fit();
+    b.alive = false;
+    free_buf_handles_.push_back(h);
 }
 
-TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, TextureFormat /*fmt*/, bool render_target) {
-    if (!initialized_ || width == 0 || height == 0 || next_desc_slot_ >= kMaxTextures) return 0;
+TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, TextureFormat fmt, bool render_target) {
+    if (!initialized_ || width == 0 || height == 0) return 0;
+
+    auto alloc_tex_handle = [&]() -> uint32_t {
+        if (!free_tex_handles_.empty()) {
+            const uint32_t h = free_tex_handles_.back();
+            free_tex_handles_.pop_back();
+            return h;
+        }
+        const uint32_t h = static_cast<uint32_t>(textures_.size());
+        textures_.emplace_back();
+        return h;
+    };
+
+    if (fmt == TextureFormat::D24S8) {
+        dk::ImageLayout dlayout;
+        dk::ImageLayoutMaker{device_}
+            .setFlags(DkImageFlags_UsageRender | DkImageFlags_HwCompression)
+            .setFormat(DkImageFormat_Z24S8)
+            .setDimensions(width, height)
+            .initialize(dlayout);
+        const uint32_t dalign = std::max<uint32_t>(static_cast<uint32_t>(dlayout.getAlignment()), 256u);
+        const uint32_t dsz = static_cast<uint32_t>(dlayout.getSize());
+        uint32_t doff = tex_pool_.alloc(dsz, dalign);
+        if (doff == UINT32_MAX) {
+            wait_all_idle();
+            doff = tex_pool_.alloc(dsz, dalign);
+            if (doff == UINT32_MAX) return 0;
+        }
+        DkTex tex{};
+        tex.alive = true;
+        tex.depth_image.initialize(dlayout, tex_memblock_, doff);
+        tex.depth_off = doff;
+        tex.depth_size = dsz;
+        tex.width = width;
+        tex.height = height;
+        tex.render_target = true;
+        tex.has_depth = true;
+        tex.is_depth_only = true;
+        if (in_frame_) {
+            auto& cb = cur_cmdbuf();
+            cb.tiledCacheOp(DkTiledCacheOp_Flush);
+            dk::ImageView dv{tex.depth_image};
+            cb.bindRenderTargets({}, &dv);
+            cb.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f}});
+            cb.setScissors(0, {DkScissor{0, 0, width, height}});
+            cb.clearDepthStencil(true, 1.0f, 0xffu, 0u);
+            cb.tiledCacheOp(DkTiledCacheOp_Flush);
+            cb.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            rt_dirty_ = true;
+        } else {
+            wait_all_idle();
+            upload_cmdbuf_.clear();
+            dk::ImageView dv{tex.depth_image};
+            upload_cmdbuf_.bindRenderTargets({}, &dv);
+            upload_cmdbuf_.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f}});
+            upload_cmdbuf_.setScissors(0, {DkScissor{0, 0, width, height}});
+            upload_cmdbuf_.clearDepthStencil(true, 1.0f, 0xffu, 0u);
+            upload_cmdbuf_.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            queue_.submitCommands(upload_cmdbuf_.finishList());
+            queue_.waitIdle();
+            reset_cmdbuf_if_overflowed(-1);
+        }
+        const uint32_t h = alloc_tex_handle();
+        textures_[h] = tex;
+        return h;
+    }
+
+    auto alloc_desc_slot = [&]() -> uint32_t {
+        if (!free_desc_slots_.empty()) {
+            const uint32_t s = free_desc_slots_.back();
+            free_desc_slots_.pop_back();
+            return s;
+        }
+        if (next_desc_slot_ < kMaxTextures) return next_desc_slot_++;
+        return 0;
+    };
+
+    uint32_t dslot = alloc_desc_slot();
+    if (dslot == 0) {
+        wait_all_idle();
+        dslot = alloc_desc_slot();
+        if (dslot == 0) return 0;
+    }
+
+    const bool is_bcn = !render_target && (fmt == TextureFormat::DXT1 || fmt == TextureFormat::DXT3 || fmt == TextureFormat::DXT5);
+    DkImageFormat dk_fmt = DkImageFormat_RGBA8_Unorm;
+    if (is_bcn) {
+        if (fmt == TextureFormat::DXT1) dk_fmt = DkImageFormat_RGBA_BC1;
+        else if (fmt == TextureFormat::DXT3) dk_fmt = DkImageFormat_RGBA_BC2;
+        else dk_fmt = DkImageFormat_RGBA_BC3;
+    }
     dk::ImageLayout layout;
-    uint32_t img_flags = DkImageFlags_Usage2DEngine;
-    if (render_target) img_flags |= DkImageFlags_UsageRender;
+    uint32_t img_flags = is_bcn ? 0u : static_cast<uint32_t>(DkImageFlags_Usage2DEngine);
+    if (render_target) img_flags |= DkImageFlags_UsageRender | DkImageFlags_HwCompression;
+    const uint32_t mip_levels = is_bcn ? 1u : calc_mip_levels(width, height, render_target);
     dk::ImageLayoutMaker{device_}
         .setFlags(img_flags)
-        .setFormat(DkImageFormat_RGBA8_Unorm)
+        .setFormat(dk_fmt)
         .setDimensions(width, height)
+        .setMipLevels(mip_levels)
         .initialize(layout);
 
     const uint32_t align = std::max<uint32_t>(static_cast<uint32_t>(layout.getAlignment()), 256u);
-    const uint32_t off = align_up(tex_cursor_, align);
     const uint32_t sz = static_cast<uint32_t>(layout.getSize());
-    if (off + sz > kTexPoolSize) return 0;
+    uint32_t off = tex_pool_.alloc(sz, align);
+    if (off == UINT32_MAX) {
+        wait_all_idle();
+        off = tex_pool_.alloc(sz, align);
+        if (off == UINT32_MAX) {
+            free_desc_slots_.push_back(dslot);
+            return 0;
+        }
+    }
 
+    const bool opaque_alpha = (fmt == TextureFormat::RGBX8);
     DkTex tex{};
+    tex.alive = true;
     tex.image.initialize(layout, tex_memblock_, off);
+    tex.color_off = off;
+    tex.color_size = sz;
     tex.width = width;
     tex.height = height;
-    tex.desc_slot = next_desc_slot_++;
+    tex.desc_slot = dslot;
+    tex.mip_levels = mip_levels;
+    tex.fmt = is_bcn ? fmt : (opaque_alpha ? TextureFormat::RGBX8 : TextureFormat::RGBA8);
     tex.render_target = render_target;
-    tex_cursor_ = off + sz;
+    tex.opaque_alpha = opaque_alpha;
+
+    if (render_target) {
+        dk::ImageLayout dlayout;
+        dk::ImageLayoutMaker{device_}
+            .setFlags(DkImageFlags_UsageRender | DkImageFlags_HwCompression)
+            .setFormat(DkImageFormat_Z24S8)
+            .setDimensions(width, height)
+            .initialize(dlayout);
+        const uint32_t dalign = std::max<uint32_t>(static_cast<uint32_t>(dlayout.getAlignment()), 256u);
+        const uint32_t dsz = static_cast<uint32_t>(dlayout.getSize());
+        uint32_t doff = tex_pool_.alloc(dsz, dalign);
+        if (doff == UINT32_MAX) {
+            wait_all_idle();
+            doff = tex_pool_.alloc(dsz, dalign);
+        }
+        if (doff != UINT32_MAX) {
+            tex.depth_image.initialize(dlayout, tex_memblock_, doff);
+            tex.depth_off = doff;
+            tex.depth_size = dsz;
+            tex.has_depth = true;
+        }
+        if (in_frame_) {
+            auto& cb = cur_cmdbuf();
+            cb.tiledCacheOp(DkTiledCacheOp_Flush);
+            dk::ImageView color_view{tex.image};
+            if (tex.has_depth) {
+                dk::ImageView depth_view{tex.depth_image};
+                cb.bindRenderTargets(&color_view, &depth_view);
+            } else {
+                cb.bindRenderTargets(&color_view, nullptr);
+            }
+            cb.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f}});
+            cb.setScissors(0, {DkScissor{0, 0, width, height}});
+            cb.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, opaque_alpha ? 1.0f : 0.0f);
+            if (tex.has_depth) cb.clearDepthStencil(true, 1.0f, 0xffu, 0u);
+            cb.tiledCacheOp(DkTiledCacheOp_Flush);
+            cb.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            rt_dirty_ = true;
+        } else {
+            wait_all_idle();
+            upload_cmdbuf_.clear();
+            dk::ImageView color_view{tex.image};
+            if (tex.has_depth) {
+                dk::ImageView depth_view{tex.depth_image};
+                upload_cmdbuf_.bindRenderTargets(&color_view, &depth_view);
+            } else {
+                upload_cmdbuf_.bindRenderTargets(&color_view, nullptr);
+            }
+            upload_cmdbuf_.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f}});
+            upload_cmdbuf_.setScissors(0, {DkScissor{0, 0, width, height}});
+            upload_cmdbuf_.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, opaque_alpha ? 1.0f : 0.0f);
+            if (tex.has_depth) upload_cmdbuf_.clearDepthStencil(true, 1.0f, 0xffu, 0u);
+            upload_cmdbuf_.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+            queue_.submitCommands(upload_cmdbuf_.finishList());
+            queue_.waitIdle();
+            reset_cmdbuf_if_overflowed(-1);
+            images_dirty_ = true;
+        }
+    }
 
     auto* img_descs = reinterpret_cast<dk::ImageDescriptor*>(desc_memblock_.getCpuAddr());
-    img_descs[tex.desc_slot].initialize(dk::ImageView{tex.image});
+    dk::ImageView desc_view{tex.image};
+    if (opaque_alpha) {
+        desc_view.setSwizzle(DkImageSwizzle_Red, DkImageSwizzle_Green, DkImageSwizzle_Blue, DkImageSwizzle_One);
+    }
+    img_descs[tex.desc_slot].initialize(desc_view);
+    descriptors_dirty_ = true;
 
-    const uint32_t h = next_handle_++;
+    const uint32_t h = alloc_tex_handle();
     textures_[h] = tex;
     return h;
 }
 
 void Deko3dBackend::update_texture(TextureHandle h, const void* data, size_t size) {
-    auto it = textures_.find(h);
-    if (it == textures_.end() || !data) return;
-    upload_rgba_to_image(it->second.image, it->second.width, it->second.height, data, size);
+    if (h == 0 || h >= textures_.size() || !textures_[h].alive || textures_[h].is_depth_only || !data) return;
+    ++stat_tex_up_;
+    DkTex& t = textures_[h];
+    if (t.opaque_alpha) {
+        t.all_pixels_opaque = true;
+    } else if (!t.render_target) {
+        const auto* px = static_cast<const uint8_t*>(data);
+        if (t.fmt == TextureFormat::DXT1) {
+            const size_t nblocks = std::min(size / 8u, static_cast<size_t>((t.width + 3u) / 4u) * ((t.height + 3u) / 4u));
+            bool all_op = (nblocks > 0u);
+            for (size_t i = 0; i < nblocks; ++i) {
+                const uint8_t* b = px + i * 8u;
+                const uint16_t c0 = static_cast<uint16_t>(b[0] | (b[1] << 8));
+                const uint16_t c1 = static_cast<uint16_t>(b[2] | (b[3] << 8));
+                if (c0 <= c1) {
+                    uint32_t cbits = 0;
+                    std::memcpy(&cbits, b + 4u, 4u);
+                    if ((cbits & (cbits >> 1) & 0x55555555u) != 0u) {
+                        all_op = false;
+                        break;
+                    }
+                }
+            }
+            t.all_pixels_opaque = all_op;
+        } else if (t.fmt == TextureFormat::DXT3) {
+            const size_t nblocks = std::min(size / 16u, static_cast<size_t>((t.width + 3u) / 4u) * ((t.height + 3u) / 4u));
+            bool all_op = (nblocks > 0u);
+            for (size_t i = 0; i < nblocks; ++i) {
+                uint64_t a = 0;
+                std::memcpy(&a, px + i * 16u, 8u);
+                if (a != UINT64_MAX) { all_op = false; break; }
+            }
+            t.all_pixels_opaque = all_op;
+        } else if (t.fmt == TextureFormat::DXT5) {
+            const size_t nblocks = std::min(size / 16u, static_cast<size_t>((t.width + 3u) / 4u) * ((t.height + 3u) / 4u));
+            bool all_op = (nblocks > 0u);
+            for (size_t i = 0; i < nblocks; ++i) {
+                const uint8_t* b = px + i * 16u;
+                const uint8_t a0 = b[0], a1 = b[1];
+                if (a0 == 255u && a1 == 255u) {
+                    uint64_t abits = 0;
+                    for (int k = 0; k < 6; ++k) abits |= static_cast<uint64_t>(b[2 + k]) << (k * 8);
+                    for (int p = 0; p < 16; ++p) {
+                        if (((abits >> (p * 3)) & 7u) == 6u) { all_op = false; break; }
+                    }
+                    if (!all_op) break;
+                } else if (a0 == 255u && a1 < 255u) {
+                    uint64_t abits = 0;
+                    for (int k = 0; k < 6; ++k) abits |= static_cast<uint64_t>(b[2 + k]) << (k * 8);
+                    if (abits != 0ull) { all_op = false; break; }
+                } else {
+                    all_op = false;
+                    break;
+                }
+            }
+            t.all_pixels_opaque = all_op;
+        } else {
+            const size_t nbytes = std::min(size, static_cast<size_t>(t.width) * t.height * 4u);
+            bool all_255 = (nbytes >= 4u);
+            for (size_t i = 3u; i < nbytes; i += 4u) {
+                if (px[i] != 255u) {
+                    all_255 = false;
+                    break;
+                }
+            }
+            t.all_pixels_opaque = all_255;
+        }
+    }
+    upload_texture_to_image(t, data, size);
+}
+
+bool Deko3dBackend::read_texture(TextureHandle h, uint8_t* rgba_out, size_t size) {
+    if (!initialized_ || h == 0 || h >= textures_.size() || !textures_[h].alive || textures_[h].is_depth_only || !rgba_out) return false;
+    ++stat_read_tex_;
+    const DkTex& t = textures_[h];
+    const size_t bytes = static_cast<size_t>(t.width) * t.height * 4u;
+    if (bytes == 0 || bytes > size || bytes > kStagingPoolSize) return false;
+    if (in_frame_) {
+        flush_cmdbuf_mid_frame();
+    } else {
+        wait_all_idle();
+    }
+    upload_cmdbuf_.clear();
+    dk::ImageView view{t.image};
+    const DkCopyBuf dst{staging_memblocks_[0].getGpuAddr(), 0, 0};
+    const DkImageRect rect{0, 0, 0, t.width, t.height, 1};
+    upload_cmdbuf_.copyImageToBuffer(view, rect, dst);
+    upload_cmdbuf_.barrier(DkBarrier_Full, DkInvalidateFlags_L2Cache);
+    queue_.submitCommands(upload_cmdbuf_.finishList());
+    queue_.waitIdle();
+    reset_cmdbuf_if_overflowed(-1);
+    std::memcpy(rgba_out, staging_memblocks_[0].getCpuAddr(), bytes);
+    return true;
 }
 
 void Deko3dBackend::destroy_texture(TextureHandle h) {
-    textures_.erase(h);
+    if (h == 0 || h >= textures_.size() || !textures_[h].alive) return;
+    if (active_rt_ == h) { active_rt_ = 0; rt_dirty_ = true; }
+    if (active_ds_ == h) { active_ds_ = 0; rt_dirty_ = true; }
+    for (auto& bt : bound_tex_) {
+        if (bt == h) bt = 0;
+    }
+    const DkTex& t = textures_[h];
+    RetiredResource r{};
+    r.is_tex = true;
+    r.off0 = t.color_off;
+    r.sz0 = t.color_size;
+    r.off1 = t.depth_off;
+    r.sz1 = t.depth_size;
+    r.desc_slot = t.desc_slot;
+    retire_queues_[frame_slot_].push_back(r);
+    textures_[h].alive = false;
+    free_tex_handles_.push_back(h);
 }
 
-void Deko3dBackend::set_render_target(TextureHandle color, TextureHandle /*depth*/) {
+void Deko3dBackend::set_render_target(TextureHandle color, TextureHandle depth) {
+    if (active_rt_ == color && active_ds_ == depth) {
+        if (has_custom_vp_) {
+            has_custom_vp_ = false;
+            if (initialized_ && in_frame_ && !rt_dirty_) {
+                apply_active_viewport_scissor();
+            }
+        }
+        return;
+    }
     active_rt_ = color;
-    if (in_frame_) {
-        cmdbuf_.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
-        bind_active_render_target();
+    active_ds_ = depth;
+    has_custom_vp_ = false;
+    rt_dirty_ = true;
+}
+
+ShaderHandle Deko3dBackend::load_shader_pair(uint32_t vs_id, uint32_t ps_id) {
+    if (vs_id == 0 && ps_id == 0) return 1u;
+    auto is_loaded = [&](uint32_t sid) -> bool {
+        if (sid < 100u) return false;
+        const uint32_t idx = sid - 100u;
+        return idx < loaded_shaders_.size() && shader_loaded_[idx];
+    };
+    const uint32_t ok_vs = is_loaded(vs_id) ? vs_id : 0u;
+    const uint32_t ok_ps = is_loaded(ps_id) ? ps_id : 0u;
+    if (ok_vs == 0u && ok_ps == 0u) return 1u;
+    return (ok_vs << 16) | ok_ps;
+}
+
+static bool is_std_mod_pair(int pk) {
+    const int a1 = pk & 15;
+    const int a2 = (pk >> 4) & 15;
+    return (a1 == 2 && (a2 == 0 || a2 == 1)) || ((a1 == 0 || a1 == 1) && a2 == 2);
+}
+
+static bool is_planar_clip_vs(uint32_t sid) {
+    switch (sid) {
+        case 36u: case 37u: case 38u: case 42u: case 48u: case 49u:
+        case 51u: case 53u: case 59u: case 62u: case 63u: case 68u:
+            return true;
+        default:
+            return false;
     }
 }
 
-ShaderHandle Deko3dBackend::load_shader_pair(uint32_t /*vs_id*/, uint32_t /*ps_id*/) {
-    return 1;
+bool Deko3dBackend::is_opaque_draw() const {
+    const int afunc = static_cast<int>(ps_consts_[19u * 4u + 0u] + 0.5f);
+    if (afunc <= 0 || afunc >= 8) return true;
+    const float aref = ps_consts_[19u * 4u + 1u];
+    if (afunc == 7 && aref <= 0.001f) return true;
+    // Planar water/height clip shaders set oD0.w = step(...) to clip via alpha test.
+    const uint32_t vs_id = active_shader_pair_ >> 16;
+    if (current_depth_.write_enabled && vs_id >= 100u && is_planar_clip_vs(vs_id - 100u)) {
+        return false;
+    }
+    // With depth-write disabled and zero-preserving alpha blend, near-zero alpha fragments leave color and depth untouched.
+    if (afunc == 5 && aref <= 0.07f && !current_depth_.write_enabled && current_blend_.enabled &&
+        current_blend_.src_factor == 5u &&
+        (current_blend_.dst_factor == 6u || current_blend_.dst_factor == 2u) &&
+        current_blend_.op <= 1u) {
+        return true;
+    }
+    if ((afunc == 5 || afunc == 7) && aref <= 0.51f &&
+        (!current_blend_.enabled || current_depth_.write_enabled)) {
+        const uint32_t th0 = bound_tex_[0];
+        const bool tex0_opaque = (th0 == 0) ||
+            (th0 < textures_.size() && textures_[th0].alive &&
+             (textures_[th0].opaque_alpha || textures_[th0].all_pixels_opaque));
+        if (tex0_opaque) {
+            const int s1_cop = static_cast<int>(ps_consts_[19u * 4u + 2u] + 0.5f);
+            const int s1_aop = static_cast<int>(ps_consts_[18u * 4u + 3u] + 0.5f);
+            if (s1_cop <= 1 || s1_aop <= 1) return true;
+            const uint32_t th1 = bound_tex_[1];
+            if (th1 == 0 || (th1 < textures_.size() && textures_[th1].alive &&
+                             (textures_[th1].opaque_alpha || textures_[th1].all_pixels_opaque))) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
-void Deko3dBackend::bind_shaders(ShaderHandle /*pair*/) {
+bool Deko3dBackend::can_disable_opaque_blend(BufferHandle vb) const {
+    if (!current_blend_.enabled) return false;
+    if (current_blend_.src_factor == 2u && current_blend_.dst_factor == 1u && current_blend_.op <= 1u) {
+        return true;
+    }
+    if (!(current_blend_.src_factor == 5u && current_blend_.dst_factor == 6u && current_blend_.op <= 1u)) {
+        return false;
+    }
+    if (!current_depth_.write_enabled) return false;
+    const uint32_t vs_id = active_shader_pair_ >> 16;
+    const uint32_t ps_id = active_shader_pair_ & 0xffffu;
+    if (vs_id < 100u || ps_id >= 100u) return false;
+    const int s0_aop = static_cast<int>(ps_consts_[17u * 4u + 1u] + 0.5f);
+    const int s0_apk = static_cast<int>(ps_consts_[17u * 4u + 3u] + 0.5f);
+    const bool tex_only_alpha = (s0_aop == 2 && (s0_apk & 15) == 2) || (s0_aop == 3 && ((s0_apk >> 4) & 15) == 2);
+    const bool std_alpha = (s0_aop == 4 && is_std_mod_pair(s0_apk)) || tex_only_alpha;
+    if (!std_alpha) return false;
+
+    const uint32_t th0 = bound_tex_[0];
+    const bool tex0_opaque = (th0 == 0) ||
+        (th0 < textures_.size() && textures_[th0].alive &&
+         (textures_[th0].opaque_alpha || textures_[th0].all_pixels_opaque));
+    if (!tex0_opaque) return false;
+    const int s1_cop = static_cast<int>(ps_consts_[19u * 4u + 2u] + 0.5f);
+    const int s1_aop = static_cast<int>(ps_consts_[18u * 4u + 3u] + 0.5f);
+    if (s1_cop > 1 && s1_aop > 1) {
+        const uint32_t th1 = bound_tex_[1];
+        if (!(th1 == 0 || (th1 < textures_.size() && textures_[th1].alive &&
+                           (textures_[th1].opaque_alpha || textures_[th1].all_pixels_opaque)))) {
+            return false;
+        }
+    }
+    if (tex_only_alpha) return true; // Alpha solely from opaque texture
+
+    const uint32_t sid = vs_id - 100u;
+    if (sid == 9u || sid == 20u || sid == 21u) return true; // oD0.w = v0.w = 1.0 unconditionally
+    if (vb == 0 || vb >= buffers_.size() || !buffers_[vb].all_v2_alpha_one) return false;
+
+    switch (sid) {
+        case 8u: case 12u: case 16u: case 24u: case 27u: case 28u: case 44u:
+            return true;
+        case 7u: case 11u: case 14u: case 22u: case 23u: case 25u: case 30u:
+        case 31u: case 33u: case 41u: case 46u: case 47u: case 50u: case 52u:
+        case 56u: case 58u: case 60u: case 61u: case 64u: case 67u:
+            return vs_consts_[95u * 4u + 3u] >= 0.996f;
+        case 17u: case 19u: case 34u: case 35u: case 66u:
+            return vs_consts_[6u * 4u + 3u] >= 0.996f;
+        case 26u: case 32u:
+            return vs_consts_[83u * 4u + 3u] >= 0.996f;
+        case 45u: case 65u:
+            return vs_consts_[95u * 4u + 1u] >= 0.996f;
+        case 10u:
+            return vs_consts_[7u * 4u + 3u] >= 0.996f;
+        case 54u:
+            return vs_consts_[93u * 4u + 3u] >= 0.996f;
+        default:
+            return false;
+    }
+}
+
+void Deko3dBackend::bind_shaders(ShaderHandle pair) {
+    active_shader_pair_ = pair ? pair : 1u;
+    sync_bound_shaders();
+}
+
+void Deko3dBackend::sync_bound_shaders() {
     if (!initialized_ || !in_frame_ || !default_shaders_loaded_) return;
-    cmdbuf_.bindShaders(DkStageFlag_GraphicsMask, {&default_vs_, &default_fs_});
+    const bool alpha_test_on = !is_opaque_draw();
+    const int s0_cop = static_cast<int>(ps_consts_[17u * 4u + 0u] + 0.5f);
+    const int s0_aop = static_cast<int>(ps_consts_[17u * 4u + 1u] + 0.5f);
+    const int s0_cpk = static_cast<int>(ps_consts_[17u * 4u + 2u] + 0.5f);
+    const int s0_apk = static_cast<int>(ps_consts_[17u * 4u + 3u] + 0.5f);
+    const int s1_cop = static_cast<int>(ps_consts_[19u * 4u + 2u] + 0.5f);
+    const int flags = static_cast<int>(ps_consts_[19u * 4u + 3u] + 0.5f) & 3;
+    const int afunc = static_cast<int>(ps_consts_[19u * 4u + 0u] + 0.5f);
+    const bool std_mod = (s0_cop == 4 && is_std_mod_pair(s0_cpk) && s0_aop == 4 && is_std_mod_pair(s0_apk) && s1_cop <= 1);
+
+    // Encode specialized FF fragment shader variant in low 4 bits of key.
+    uint32_t variant = alpha_test_on ? 1u : 0u;
+    if (std_mod) {
+        if (!alpha_test_on) {
+            if (flags == 0) variant = 2u;      // fast_opaque
+            else if (flags == 1) variant = 3u; // fast_fog_opaque
+            else if (flags == 2) variant = 4u; // fast_spec_opaque
+            else if (flags == 3) variant = 5u; // fast_specfog_opaque
+        } else if (afunc == 5) {
+            variant = 6u;                      // fast_cutout
+        }
+    }
+    const uint32_t key = (active_shader_pair_ << 4) | variant;
+    if (cmd_shader_key_ == key) return;
+    cmd_shader_key_ = key;
+
+    if (active_shader_pair_ == 1u) {
+        const dk::Shader* fs = &default_fs_;
+        if (!alpha_test_on) {
+            if (std_mod && default_ui_fast_opaque_loaded_) fs = &default_ui_fast_opaque_fs_;
+            else if (default_ui_opaque_loaded_) fs = &default_ui_opaque_fs_;
+        }
+        cur_cmdbuf().bindShaders(DkStageFlag_GraphicsMask, {&default_vs_, fs});
+        return;
+    }
+    const uint32_t vs_id = active_shader_pair_ >> 16;
+    const uint32_t ps_id = active_shader_pair_ & 0xffffu;
+    const dk::Shader* vs = &default_vs_;
+    const dk::Shader* fs = (!alpha_test_on && default_ui_opaque_loaded_) ? &default_ui_opaque_fs_ : &default_fs_;
+    if (vs_id >= 100u && (vs_id - 100u) < loaded_shaders_.size() && shader_loaded_[vs_id - 100u]) {
+        vs = &loaded_shaders_[vs_id - 100u];
+        if (ps_id >= 100u && (ps_id - 100u) < loaded_shaders_.size() && shader_loaded_[ps_id - 100u]) {
+            fs = &loaded_shaders_[ps_id - 100u];
+        } else if (variant == 2u && mesh_ff_fast_opaque_loaded_) {
+            fs = &mesh_ff_fast_opaque_fs_;
+        } else if (variant == 3u && mesh_ff_fast_fog_opaque_loaded_) {
+            fs = &mesh_ff_fast_fog_opaque_fs_;
+        } else if (variant == 4u && mesh_ff_fast_spec_opaque_loaded_) {
+            fs = &mesh_ff_fast_spec_opaque_fs_;
+        } else if (variant == 5u && mesh_ff_fast_specfog_opaque_loaded_) {
+            fs = &mesh_ff_fast_specfog_opaque_fs_;
+        } else if (variant == 6u && mesh_ff_fast_cutout_loaded_) {
+            fs = &mesh_ff_fast_cutout_fs_;
+        } else if (!alpha_test_on && mesh_ff_opaque_loaded_) {
+            fs = &mesh_ff_opaque_fs_;
+        } else if (mesh_ff_loaded_) {
+            fs = &mesh_ff_fs_;
+        }
+    } else if (ps_id >= 100u && quad_4uv_loaded_ && (ps_id - 100u) < loaded_shaders_.size() && shader_loaded_[ps_id - 100u]) {
+        vs = &quad_4uv_vs_;
+        fs = &loaded_shaders_[ps_id - 100u];
+    }
+    cur_cmdbuf().bindShaders(DkStageFlag_GraphicsMask, {vs, fs});
 }
 
 void Deko3dBackend::set_vs_constants(uint32_t start_reg, const float* vec4_data, uint32_t vec4_count) {
-    if (!initialized_ || !in_frame_ || !vec4_data || start_reg + vec4_count > 192u) return;
-    cmdbuf_.pushConstants(ubo_memblock_.getGpuAddr(), kVsUboSize, start_reg * 16u, vec4_count * 16u, vec4_data);
+    if (!vec4_data || vec4_count == 0 || start_reg + vec4_count > 97u) return;
+    float* dst = vs_consts_.data() + start_reg * 4u;
+    const size_t bytes = static_cast<size_t>(vec4_count) * 16u;
+    if (std::memcmp(dst, vec4_data, bytes) != 0) {
+        std::memcpy(dst, vec4_data, bytes);
+        vs_ubo_dirty_ = true;
+    }
 }
 
 void Deko3dBackend::set_ps_constants(uint32_t start_reg, const float* vec4_data, uint32_t vec4_count) {
-    if (!initialized_ || !in_frame_ || !vec4_data || start_reg + vec4_count > 16u) return;
-    cmdbuf_.pushConstants(ubo_memblock_.getGpuAddr() + kVsUboSize, kPsUboSize, start_reg * 16u, vec4_count * 16u, vec4_data);
+    if (!vec4_data || vec4_count == 0 || start_reg + vec4_count > 20u) return;
+    float* dst = ps_consts_.data() + start_reg * 4u;
+    const size_t bytes = static_cast<size_t>(vec4_count) * 16u;
+    if (std::memcmp(dst, vec4_data, bytes) != 0) {
+        std::memcpy(dst, vec4_data, bytes);
+        ps_ubo_dirty_ = true;
+    }
 }
 
 void Deko3dBackend::set_blend_state(const BlendState& state) {
+    current_blend_ = state;
     if (!initialized_ || !in_frame_) return;
-    dk::ColorState cs;
-    cs.setBlendEnable(0, state.enabled);
-    cmdbuf_.bindColorState(cs);
+    if (cmd_blend_valid_ && cmd_blend_.enabled == state.enabled &&
+        cmd_blend_.src_factor == state.src_factor && cmd_blend_.dst_factor == state.dst_factor &&
+        cmd_blend_.op == state.op) {
+        return;
+    }
+    cmd_blend_ = state;
+    cmd_blend_valid_ = true;
+    const bool eff_blend = state.enabled &&
+        !(state.src_factor == 2u && state.dst_factor == 1u && state.op <= 1u);
+    if (cmd_blend_enabled_ != eff_blend) {
+        dk::ColorState cs;
+        cs.setBlendEnable(0, eff_blend);
+        cur_cmdbuf().bindColorState(cs);
+        cmd_blend_enabled_ = eff_blend;
+    }
     dk::BlendState bs;
     bs.srcColorBlendFactor = map_d3d_blend(state.src_factor);
     bs.dstColorBlendFactor = map_d3d_blend(state.dst_factor);
-    bs.srcAlphaBlendFactor = DkBlendFactor_One;
-    bs.dstAlphaBlendFactor = DkBlendFactor_Zero;
-    cmdbuf_.bindBlendStates(0, {bs});
+    bs.srcAlphaBlendFactor = map_d3d_blend(state.src_factor);
+    bs.dstAlphaBlendFactor = map_d3d_blend(state.dst_factor);
+    bs.colorBlendOp = map_d3d_blend_op(state.op);
+    bs.alphaBlendOp = map_d3d_blend_op(state.op);
+    cur_cmdbuf().bindBlendStates(0, {bs});
 }
 
 void Deko3dBackend::set_depth_state(const DepthState& state) {
+    current_depth_ = state;
     if (!initialized_ || !in_frame_) return;
+    if (cmd_depth_valid_ && cmd_depth_.test_enabled == state.test_enabled &&
+        cmd_depth_.write_enabled == state.write_enabled &&
+        cmd_depth_.compare_func == state.compare_func) {
+        return;
+    }
+    cmd_depth_ = state;
+    cmd_depth_valid_ = true;
     dk::DepthStencilState ds;
     ds.setDepthTestEnable(state.test_enabled);
     ds.setDepthWriteEnable(state.write_enabled);
-    ds.setDepthCompareOp(DkCompareOp_Lequal);
-    cmdbuf_.bindDepthStencilState(ds);
+    ds.setDepthCompareOp(map_d3d_cmp(state.compare_func));
+    cur_cmdbuf().bindDepthStencilState(ds);
+}
+
+void Deko3dBackend::set_cull_mode(uint8_t d3d_cull_mode, bool /*flip_winding*/) {
+    current_cull_mode_ = d3d_cull_mode;
+    if (!initialized_ || !in_frame_) return;
+    if (cmd_cull_mode_ == d3d_cull_mode) return;
+    cmd_cull_mode_ = d3d_cull_mode;
+    dk::RasterizerState rs;
+    rs.setFrontFace(DkFrontFace_CW);
+    rs.setCullMode(d3d_cull_mode == 1u ? DkFace_None
+                                       : (d3d_cull_mode == 2u ? DkFace_Front : DkFace_Back));
+    cur_cmdbuf().bindRasterizerState(rs);
 }
 
 void Deko3dBackend::bind_texture(uint32_t stage, TextureHandle tex) {
-    if (stage == 0) bound_tex0_ = tex;
-    if (!initialized_ || !in_frame_) return;
-    uint32_t slot = 0;
-    auto it = textures_.find(tex);
-    if (it != textures_.end()) slot = it->second.desc_slot;
-    cmdbuf_.bindTextures(DkStage_Fragment, stage, {dkMakeTextureHandle(slot, 0)});
+    if (stage < bound_tex_.size()) bound_tex_[stage] = tex;
 }
 
-void Deko3dBackend::draw_indexed(PrimitiveTopology /*topo*/, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count) {
-    if (!initialized_ || !in_frame_ || !default_shaders_loaded_) return;
-    auto vbit = buffers_.find(vb);
-    auto ibit = buffers_.find(ib);
-    if (vbit == buffers_.end() || ibit == buffers_.end()) return;
-    uint32_t slot = 0;
-    auto tit = textures_.find(bound_tex0_);
-    if (tit != textures_.end()) slot = tit->second.desc_slot;
-    cmdbuf_.bindTextures(DkStage_Fragment, 0, {dkMakeTextureHandle(slot, 0)});
+void Deko3dBackend::set_sampler_wrap(uint32_t stage, bool clamp_u, bool clamp_v) {
+    if (stage >= bound_samp_.size()) return;
+    bound_samp_[stage] = static_cast<uint8_t>((clamp_u ? 1u : 0u) | (clamp_v ? 2u : 0u));
+}
 
-    const DkGpuAddr vb_base = vbit->second.dynamic ? dynamic_ring_memblock_.getGpuAddr() : data_memblock_.getGpuAddr();
-    const DkGpuAddr ib_base = ibit->second.dynamic ? dynamic_ring_memblock_.getGpuAddr() : data_memblock_.getGpuAddr();
-    const uint32_t vb_off = vbit->second.dynamic ? vbit->second.active_offset : vbit->second.offset;
-    const uint32_t vb_sz = static_cast<uint32_t>(vbit->second.dynamic ? vbit->second.active_size : vbit->second.size);
-    const uint32_t ib_off = ibit->second.dynamic ? ibit->second.active_offset : ibit->second.offset;
+void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count,
+                                 uint32_t start_index, int32_t base_vertex, VertexLayout layout, bool index_32bit) {
+    if (!initialized_ || !default_shaders_loaded_ || index_count == 0) return;
+    if (vb == 0 || vb >= buffers_.size() || !buffers_[vb].alive ||
+        ib == 0 || ib >= buffers_.size() || !buffers_[ib].alive) return;
+    ensure_in_frame();
+    flush_render_target();
+    sync_bound_shaders();
+    ++stat_draws_;
+    const uint32_t draw_tris = (topo == PrimitiveTopology::TriangleList)
+                                   ? (index_count / 3u)
+                                   : ((topo == PrimitiveTopology::TriangleStrip || topo == PrimitiveTopology::TriangleFan)
+                                          ? (index_count >= 2u ? index_count - 2u : 0u)
+                                          : 0u);
+    stat_tris_ += draw_tris;
+    {
+        {
+            DkBuf& vbuf = buffers_[vb];
+            if (!vbuf.dynamic && layout == VertexLayout::Mesh7Vec4 && stride >= 48u &&
+                (!vbuf.v2_alpha_scanned || vbuf.v2_alpha_stride != stride)) {
+                const uint8_t* bytes = !vbuf.shadow.empty()
+                    ? vbuf.shadow.data()
+                    : (vbuf.active_in_ring
+                           ? (static_cast<const uint8_t*>(dynamic_ring_memblocks_[vbuf.active_ring_slot].getCpuAddr()) + vbuf.active_offset)
+                           : (static_cast<const uint8_t*>(data_memblock_.getCpuAddr()) + vbuf.offset));
+                const size_t nbytes = vbuf.size;
+                bool all_one = (nbytes >= stride);
+                for (size_t pos = 44u; pos + 4u <= nbytes; pos += stride) {
+                    float a = 0.0f;
+                    std::memcpy(&a, bytes + pos, 4u);
+                    if (!(a >= 0.996f)) {
+                        all_one = false;
+                        break;
+                    }
+                }
+                vbuf.all_v2_alpha_one = all_one;
+                vbuf.v2_alpha_stride = stride;
+                vbuf.v2_alpha_scanned = true;
+            }
+        }
+        const bool skip_blend = can_disable_opaque_blend(vb);
+        const bool eff_blend = current_blend_.enabled && !skip_blend;
+        if (cmd_blend_enabled_ != eff_blend) {
+            dk::ColorState cs;
+            cs.setBlendEnable(0, eff_blend);
+            cur_cmdbuf().bindColorState(cs);
+            cmd_blend_enabled_ = eff_blend;
+        }
+#ifdef ZWEINX_PROFILE_RECOMP
+        const int af = static_cast<int>(ps_consts_[19u * 4u + 0u] + 0.5f);
+        if (af >= 0 && af <= 8) ++stat_afunc_hist_[af];
+        if (af == 5) {
+            if (current_blend_.enabled) ++stat_af5_blend_;
+            if (ps_consts_[19u * 4u + 1u] > 0.51f) ++stat_af5_arefhi_;
+            const uint32_t th0 = bound_tex_[0];
+            if (th0 != 0 && th0 < textures_.size() && textures_[th0].alive &&
+                !textures_[th0].opaque_alpha && !textures_[th0].all_pixels_opaque) {
+                ++stat_af5_textrans_;
+            }
+        }
+        if (!current_depth_.write_enabled) ++stat_zw0_;
+        if (skip_blend) ++stat_bl_noop_;
+        if ((cmd_shader_key_ & 0xfu) >= 2u) ++stat_fast_sh_;
+        if (current_cull_mode_ < 4u) ++stat_cull_hist_[current_cull_mode_];
+        const uint32_t pcnt = slot_pass_count_[frame_slot_];
+        if (pcnt > 0u && pcnt <= kMaxGpuPasses) {
+            auto& pm = slot_passes_[frame_slot_][pcnt - 1u];
+            pm.draws += 1u;
+            pm.tris += draw_tris;
+            if (has_custom_vp_) {
+                pm.vpw = static_cast<uint32_t>(std::max(0.0f, current_vp_.width));
+                pm.vph = static_cast<uint32_t>(std::max(0.0f, current_vp_.height));
+            } else {
+                pm.vpw = pm.rw;
+                pm.vph = pm.rh;
+            }
+        }
+        if (is_opaque_draw() && ((active_shader_pair_ & 0xffffu) < 100u)) {
+            ++stat_opaque_draws_;
+        }
+#endif
+    }
+
+    auto resolve_buf = [&](DkBuf& b, BufferHandle bh) -> std::pair<DkGpuAddr, uint32_t> {
+        if (b.dynamic) {
+            return {dynamic_ring_memblocks_[b.active_ring_slot].getGpuAddr() + b.active_offset,
+                    static_cast<uint32_t>(b.active_size)};
+        }
+        if (b.active_in_ring && b.active_ring_slot != frame_slot_) {
+            const uint8_t* src_cpu = !b.shadow.empty()
+                ? b.shadow.data()
+                : (static_cast<const uint8_t*>(dynamic_ring_memblocks_[b.active_ring_slot].getCpuAddr()) + b.active_offset);
+            if (b.data_used_epoch <= completed_epoch_) {
+                std::memcpy(static_cast<uint8_t*>(data_memblock_.getCpuAddr()) + b.offset, src_cpu, b.size);
+                b.shadow.clear();
+                b.shadow.shrink_to_fit();
+                b.active_in_ring = false;
+                buf_cache_dirty_ = true;
+            } else {
+                const uint32_t off = ring_alloc(b.size);
+                if (off != UINT32_MAX) {
+                    std::memcpy(static_cast<uint8_t*>(dynamic_ring_memblocks_[frame_slot_].getCpuAddr()) + off,
+                                src_cpu, b.size);
+                    b.active_ring_slot = frame_slot_;
+                    b.active_offset = off;
+                    slot_renamed_[frame_slot_].push_back(bh);
+                }
+            }
+        }
+        b.used_epoch = epoch_;
+        if (b.active_in_ring) {
+            return {dynamic_ring_memblocks_[b.active_ring_slot].getGpuAddr() + b.active_offset,
+                    static_cast<uint32_t>(b.size)};
+        }
+        b.data_used_epoch = epoch_;
+        return {data_memblock_.getGpuAddr() + b.offset, static_cast<uint32_t>(b.size)};
+    };
+
+    const auto [vb_addr, vb_sz] = resolve_buf(buffers_[vb], vb);
+    const auto [ib_addr, ib_sz] = resolve_buf(buffers_[ib], ib);
+    (void)ib_sz;
     if (vb_sz == 0) return;
 
-    cmdbuf_.bindVtxBuffer(0, vb_base + vb_off, vb_sz);
-    cmdbuf_.bindVtxBufferState({DkVtxBufferState{stride, 0}});
-    cmdbuf_.bindIdxBuffer(DkIdxFormat_Uint16, ib_base + ib_off);
-    cmdbuf_.drawIndexed(DkPrimitive_Triangles, index_count, 1, 0, 0, 0);
+    auto& cb = cur_cmdbuf();
+
+    if (descriptors_dirty_ || images_dirty_ || buf_cache_dirty_) {
+        uint32_t inv = 0;
+        if (descriptors_dirty_) inv |= DkInvalidateFlags_Descriptors;
+        if (images_dirty_) inv |= DkInvalidateFlags_Image;
+        if (buf_cache_dirty_) inv |= DkInvalidateFlags_L2Cache;
+        cb.barrier(DkBarrier_None, inv);
+        descriptors_dirty_ = false;
+        images_dirty_ = false;
+        buf_cache_dirty_ = false;
+    }
+
+    // Ring-buffered UBO slices let Maxwell overlap draw calls without per-draw pushConstants WFI stalls.
+    if (vs_ubo_dirty_ || ps_ubo_dirty_) {
+        if (align_up(ubo_ring_cursors_[frame_slot_], DK_UNIFORM_BUF_ALIGNMENT) + kVsUboSize + kPsUboSize > kUboRingSize) {
+            flush_cmdbuf_mid_frame();
+        }
+        auto* ubo_cpu = static_cast<uint8_t*>(ubo_ring_memblocks_[frame_slot_].getCpuAddr());
+        const DkGpuAddr ubo_gpu = ubo_ring_memblocks_[frame_slot_].getGpuAddr();
+        if (vs_ubo_dirty_) {
+            const uint32_t off = align_up(ubo_ring_cursors_[frame_slot_], DK_UNIFORM_BUF_ALIGNMENT);
+            ubo_ring_cursors_[frame_slot_] = off + kVsUboSize;
+            std::memcpy(ubo_cpu + off, vs_consts_.data(), kVsUboCopySize);
+            cur_cmdbuf().bindUniformBuffer(DkStage_Vertex, 0, ubo_gpu + off, kVsUboSize);
+            vs_ubo_dirty_ = false;
+        }
+        if (ps_ubo_dirty_) {
+            const uint32_t off = align_up(ubo_ring_cursors_[frame_slot_], DK_UNIFORM_BUF_ALIGNMENT);
+            ubo_ring_cursors_[frame_slot_] = off + kPsUboSize;
+            std::memcpy(ubo_cpu + off, ps_consts_.data(), kPsUboCopySize);
+            cur_cmdbuf().bindUniformBuffer(DkStage_Fragment, 1, ubo_gpu + off, kPsUboSize);
+            ps_ubo_dirty_ = false;
+        }
+    }
+
+    uint32_t used_stages = 0x1u;
+    if (active_shader_pair_ != 1u) {
+        const uint32_t vs_id = active_shader_pair_ >> 16;
+        const uint32_t ps_id = active_shader_pair_ & 0xffffu;
+        if (ps_id >= 100u) {
+            if (ps_id == 100u) used_stages = 0xfu;
+            else if (ps_id == 102u || ps_id == 103u) used_stages = 0x1u;
+            else used_stages = 0x7u;
+        } else if (vs_id >= 100u) {
+            used_stages = (ps_consts_[19u * 4u + 2u] > 1.5f) ? 0x3u : 0x1u;
+        }
+    }
+
+    uint32_t self_copy_slot = 0;
+    if (active_rt_ != 0 && active_rt_ < textures_.size() && textures_[active_rt_].alive && !textures_[active_rt_].is_depth_only) {
+        bool self_sampled = false;
+        for (uint32_t s = 0; s < 4u; ++s) {
+            if (((used_stages >> s) & 1u) != 0u && bound_tex_[s] == active_rt_) {
+                self_sampled = true;
+                break;
+            }
+        }
+        if (self_sampled) {
+            ++stat_self_copy_;
+            const DkTex& rt = textures_[active_rt_];
+            bool desc_updated = false;
+            if (self_copy_desc_slot_ == 0) {
+                if (!free_desc_slots_.empty()) {
+                    self_copy_desc_slot_ = free_desc_slots_.back();
+                    free_desc_slots_.pop_back();
+                } else if (next_desc_slot_ < kMaxTextures) {
+                    self_copy_desc_slot_ = next_desc_slot_++;
+                }
+            }
+            if (self_copy_desc_slot_ != 0 && (self_copy_w_ != rt.width || self_copy_h_ != rt.height || self_copy_size_ == 0)) {
+                if (self_copy_size_ != 0) {
+                    RetiredResource rr{};
+                    rr.is_tex = true;
+                    rr.off0 = self_copy_off_;
+                    rr.sz0 = self_copy_size_;
+                    retire_queues_[frame_slot_].push_back(rr);
+                }
+                dk::ImageLayout sc_layout;
+                dk::ImageLayoutMaker{device_}
+                    .setFlags(DkImageFlags_Usage2DEngine)
+                    .setFormat(DkImageFormat_RGBA8_Unorm)
+                    .setDimensions(rt.width, rt.height)
+                    .initialize(sc_layout);
+                const uint32_t sc_align = std::max<uint32_t>(static_cast<uint32_t>(sc_layout.getAlignment()), 256u);
+                const uint32_t sc_sz = static_cast<uint32_t>(sc_layout.getSize());
+                uint32_t sc_off = tex_pool_.alloc(sc_sz, sc_align);
+                if (sc_off == UINT32_MAX) {
+                    flush_cmdbuf_mid_frame();
+                    sc_off = tex_pool_.alloc(sc_sz, sc_align);
+                }
+                if (sc_off != UINT32_MAX) {
+                    self_copy_img_.initialize(sc_layout, tex_memblock_, sc_off);
+                    self_copy_off_ = sc_off;
+                    self_copy_size_ = sc_sz;
+                    self_copy_w_ = rt.width;
+                    self_copy_h_ = rt.height;
+                    desc_updated = true;
+                } else {
+                    self_copy_off_ = self_copy_size_ = self_copy_w_ = self_copy_h_ = 0;
+                }
+            }
+            if (self_copy_desc_slot_ != 0 && self_copy_size_ != 0) {
+                if (desc_updated || self_copy_opaque_ != rt.opaque_alpha) {
+                    auto* img_descs = reinterpret_cast<dk::ImageDescriptor*>(desc_memblock_.getCpuAddr());
+                    dk::ImageView sv{self_copy_img_};
+                    if (rt.opaque_alpha) {
+                        sv.setSwizzle(DkImageSwizzle_Red, DkImageSwizzle_Green, DkImageSwizzle_Blue, DkImageSwizzle_One);
+                    }
+                    img_descs[self_copy_desc_slot_].initialize(sv);
+                    self_copy_opaque_ = rt.opaque_alpha;
+                    desc_updated = true;
+                }
+                DkImageRect rect{0, 0, 0, rt.width, rt.height, 1};
+                if (has_custom_vp_) {
+                    const uint32_t sx = current_vp_.x > 4.0f ? static_cast<uint32_t>(current_vp_.x) - 4u : 0u;
+                    const uint32_t sy = current_vp_.y > 4.0f ? static_cast<uint32_t>(current_vp_.y) - 4u : 0u;
+                    const uint32_t ex = std::min(rt.width, static_cast<uint32_t>(std::max(0.0f, current_vp_.x + current_vp_.width)) + 4u);
+                    const uint32_t ey = std::min(rt.height, static_cast<uint32_t>(std::max(0.0f, current_vp_.y + current_vp_.height)) + 4u);
+                    if (ex > sx && ey > sy) {
+                        rect = DkImageRect{sx, sy, 0, ex - sx, ey - sy, 1};
+                    }
+                }
+                cb.tiledCacheOp(DkTiledCacheOp_Flush);
+                cb.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+                cb.copyImage(dk::ImageView{rt.image}, rect, dk::ImageView{self_copy_img_}, rect);
+                cb.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache |
+                                           (desc_updated ? DkInvalidateFlags_Descriptors : 0u));
+                self_copy_slot = self_copy_desc_slot_;
+            }
+        }
+    }
+
+    std::array<DkResHandle, 4> tex_handles{};
+    for (uint32_t s = 0; s < 4u; ++s) {
+        uint32_t slot = 0;
+        const uint32_t th = bound_tex_[s];
+        if (th == active_rt_ && active_rt_ != 0) {
+            slot = (((used_stages >> s) & 1u) != 0u) ? self_copy_slot : 0u;
+        } else if (th != 0 && th < textures_.size() && textures_[th].alive && !textures_[th].is_depth_only) {
+            slot = textures_[th].desc_slot;
+        }
+        tex_handles[s] = dkMakeTextureHandle(slot, bound_samp_[s]);
+    }
+    if (!cmd_tex_valid_ || tex_handles != cmd_bound_tex_) {
+        cb.bindTextures(DkStage_Fragment, 0, tex_handles);
+        cmd_bound_tex_ = tex_handles;
+        cmd_tex_valid_ = true;
+    }
+
+    const uint32_t layout_key = (static_cast<uint32_t>(layout) << 16) | std::min<uint32_t>(stride, 256u);
+    if (cmd_vtx_layout_ != layout_key) {
+        cmd_vtx_layout_ = layout_key;
+        auto make_attr = [stride](uint32_t off, uint32_t bytes, DkVtxAttribSize sz) -> DkVtxAttribState {
+            if (off + bytes <= stride) {
+                return DkVtxAttribState{0, 0, off, sz, DkVtxAttribType_Float, 0};
+            }
+            return DkVtxAttribState{0, 1, 0, sz, DkVtxAttribType_Float, 0};
+        };
+        if (layout == VertexLayout::Mesh7Vec4) {
+            const std::array<DkVtxAttribState, 7> attribs{{
+                make_attr(0, 16, DkVtxAttribSize_4x32),
+                make_attr(16, 16, DkVtxAttribSize_4x32),
+                make_attr(32, 16, DkVtxAttribSize_4x32),
+                make_attr(48, 16, DkVtxAttribSize_4x32),
+                make_attr(64, 16, DkVtxAttribSize_4x32),
+                make_attr(80, 16, DkVtxAttribSize_4x32),
+                make_attr(96, 16, DkVtxAttribSize_4x32),
+            }};
+            cb.bindVtxAttribState(attribs);
+        } else if (layout == VertexLayout::Quad4Uv) {
+            const std::array<DkVtxAttribState, 7> attribs{{
+                make_attr(0, 12, DkVtxAttribSize_3x32),
+                make_attr(12, 16, DkVtxAttribSize_4x32),
+                make_attr(28, 8, DkVtxAttribSize_2x32),
+                make_attr(36, 8, DkVtxAttribSize_2x32),
+                make_attr(44, 8, DkVtxAttribSize_2x32),
+                make_attr(52, 8, DkVtxAttribSize_2x32),
+                make_attr(60, 16, DkVtxAttribSize_4x32),
+            }};
+            cb.bindVtxAttribState(attribs);
+        } else {
+            const std::array<DkVtxAttribState, 4> attribs{{
+                make_attr(0, 12, DkVtxAttribSize_3x32),
+                make_attr(12, 8, DkVtxAttribSize_2x32),
+                make_attr(20, 16, DkVtxAttribSize_4x32),
+                make_attr(36, 16, DkVtxAttribSize_4x32),
+            }};
+            cb.bindVtxAttribState(attribs);
+        }
+    }
+
+    DkPrimitive dk_topo = DkPrimitive_Triangles;
+    if (topo == PrimitiveTopology::TriangleStrip) dk_topo = DkPrimitive_TriangleStrip;
+    else if (topo == PrimitiveTopology::TriangleFan) dk_topo = DkPrimitive_TriangleFan;
+    else if (topo == PrimitiveTopology::LineList) dk_topo = DkPrimitive_Lines;
+
+    cb.bindVtxBuffer(0, vb_addr, vb_sz);
+    cb.bindVtxBufferState({DkVtxBufferState{stride, 0}});
+    cb.bindIdxBuffer(index_32bit ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16, ib_addr);
+    cb.drawIndexed(dk_topo, index_count, 1, start_index, base_vertex, 0);
 }
 
 } // namespace zweinx::rhi

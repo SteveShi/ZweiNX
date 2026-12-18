@@ -32,14 +32,27 @@ std::string read_cstr(const GuestArena& arena, uint32_t va) {
 
 } // namespace
 
-GuestArena::GuestArena() : mem_(kArenaSize, 0) {}
+GuestArena::GuestArena() : mem_(kArenaSize + 64u, 0) {
+    reset_heap(0x04000000u);
+}
+
+void GuestArena::reset_heap(uint32_t base_va) {
+    heap_base_ = (base_va + 0xffffu) & ~0xffffu;
+    if (heap_base_ < 0x04000000u) heap_base_ = 0x04000000u;
+    heap_used_bytes_ = 0;
+    free_blocks_.clear();
+    alloc_blocks_.clear();
+    if (heap_base_ < kHeapLimit) {
+        free_blocks_[heap_base_] = kHeapLimit - heap_base_;
+    }
+}
 
 bool GuestArena::in_bounds(uint32_t va, size_t len) const {
     if (va < kArenaBase) {
         return false;
     }
     const uint64_t off = static_cast<uint64_t>(va - kArenaBase);
-    return off + len <= mem_.size();
+    return off + len <= kArenaSize;
 }
 
 uint8_t* GuestArena::ptr(uint32_t va) {
@@ -51,13 +64,63 @@ const uint8_t* GuestArena::ptr(uint32_t va) const {
 }
 
 uint32_t GuestArena::guest_heap_alloc(uint32_t bytes, uint32_t align) {
-    const uint32_t mask = align > 1 ? (align - 1) : 0;
-    const uint32_t aligned = (heap_cursor_ + mask) & ~mask;
-    if (static_cast<uint64_t>(aligned) + bytes > kHeapLimit || !in_bounds(aligned, bytes)) {
-        return 0;
+    const uint32_t req = bytes ? bytes : 16u;
+    const uint32_t eff_align = std::max(align, 16u);
+    const uint32_t mask = eff_align - 1u;
+    const uint32_t alloc_sz = (req + 15u) & ~15u;
+
+    for (auto it = free_blocks_.begin(); it != free_blocks_.end(); ++it) {
+        const uint32_t blk_start = it->first;
+        const uint32_t blk_size = it->second;
+        const uint32_t aligned = (blk_start + mask) & ~mask;
+        const uint64_t pad = static_cast<uint64_t>(aligned) - blk_start;
+        if (pad + alloc_sz > blk_size) continue;
+        if (static_cast<uint64_t>(aligned) + alloc_sz > kHeapLimit || !in_bounds(aligned, alloc_sz)) continue;
+
+        free_blocks_.erase(it);
+        if (pad > 0) {
+            free_blocks_[blk_start] = static_cast<uint32_t>(pad);
+        }
+        const uint32_t tail_start = aligned + alloc_sz;
+        const uint32_t blk_end = blk_start + blk_size;
+        if (tail_start < blk_end) {
+            free_blocks_[tail_start] = blk_end - tail_start;
+        }
+        alloc_blocks_[aligned] = HeapBlock{alloc_sz, bytes};
+        heap_used_bytes_ += alloc_sz;
+        return aligned;
     }
-    heap_cursor_ = aligned + bytes;
-    return aligned;
+    return 0;
+}
+
+bool GuestArena::guest_heap_free(uint32_t va) {
+    if (va == 0) return false;
+    auto ait = alloc_blocks_.find(va);
+    if (ait == alloc_blocks_.end()) return false;
+    uint32_t start = va;
+    uint32_t size = ait->second.alloc_sz;
+    alloc_blocks_.erase(ait);
+    heap_used_bytes_ = (heap_used_bytes_ >= size) ? (heap_used_bytes_ - size) : 0u;
+
+    auto next = free_blocks_.lower_bound(start);
+    if (next != free_blocks_.end() && start + size == next->first) {
+        size += next->second;
+        next = free_blocks_.erase(next);
+    }
+    if (next != free_blocks_.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == start) {
+            prev->second += size;
+            return true;
+        }
+    }
+    free_blocks_[start] = size;
+    return true;
+}
+
+uint32_t GuestArena::guest_heap_size(uint32_t va) const {
+    auto ait = alloc_blocks_.find(va);
+    return ait != alloc_blocks_.end() ? ait->second.req_sz : UINT32_MAX;
 }
 
 bool GuestArena::load_pe32(const std::string& exe_path, std::string& err_out) {
@@ -214,10 +277,7 @@ bool GuestArena::load_pe32(const std::string& exe_path, std::string& err_out) {
         }
     }
 
-    heap_cursor_ = (image_base_ + image_size_ + 0xffffu) & ~0xffffu;
-    if (heap_cursor_ < 0x04000000u) {
-        heap_cursor_ = 0x04000000u;
-    }
+    reset_heap(image_base_ + image_size_);
     return true;
 }
 

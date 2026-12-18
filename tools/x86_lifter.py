@@ -91,6 +91,16 @@ def parse_pe(exe_bytes: bytes):
     return ep_va, iat_vas, secs, va_to_off
 
 
+def find_objdump_cmd():
+    import shutil
+    if shutil.which("llvm-objdump"):
+        return ["llvm-objdump", "-d", "--x86-asm-syntax=intel"]
+    probe = subprocess.run(["objdump", "--help"], capture_output=True, text=True)
+    if "--x86-asm-syntax" in (probe.stdout + probe.stderr):
+        return ["objdump", "-d", "--x86-asm-syntax=intel"]
+    return ["objdump", "-d", "-M", "intel"]
+
+
 def parse_objdump_lines(text: str):
     out = []
     for line in text.splitlines():
@@ -105,14 +115,15 @@ def parse_objdump_lines(text: str):
             sub = ops_raw.split(None, 1)
             mnem = f"{mnem}_{sub[0].lower()}"
             ops_raw = sub[1].strip() if len(sub) > 1 else ""
-        ops = [o.strip() for o in ops_raw.split(",") if o.strip()]
+        ops = [o.strip().lower() for o in ops_raw.split(",") if o.strip()]
         out.append((va, mnem, ops))
     return out
 
 
 def disassemble_all(exe_path: Path, exec_ranges, secs, exe_bytes: bytes, va_to_off):
+    objdump_cmd = find_objdump_cmd()
     res = subprocess.run(
-        ["objdump", "-d", "--x86-asm-syntax=intel", str(exe_path)],
+        objdump_cmd + [str(exe_path)],
         capture_output=True, text=True, check=True,
     )
     insns = parse_objdump_lines(res.stdout)
@@ -150,17 +161,19 @@ def disassemble_all(exe_path: Path, exec_ranges, secs, exe_bytes: bytes, va_to_o
                                         t = struct.unpack_from("<I", exe_bytes, pos)[0]
                                         if in_exec(t) and abs(t - va) < 0x20000:
                                             jt_targets.add(t)
+                                misses = 0
                                 for k in range(256):
                                     pos = off + k * 4
                                     if pos + 4 > len(exe_bytes):
                                         break
                                     t = struct.unpack_from("<I", exe_bytes, pos)[0]
-                                    if in_exec(t) and abs(t - va) < 0x20000:
+                                    if in_exec(t) and abs(t - va) < 0x40000:
                                         jt_targets.add(t)
-                                    elif k == 0:
-                                        continue
+                                        misses = 0
                                     else:
-                                        break
+                                        misses += 1
+                                        if (k >= 32 and misses >= 16) or misses >= 32:
+                                            break
             elif mnem in ("push", "mov") and ops:
                 tm = re.match(r"^0x([0-9a-fA-F]+)$", ops[-1])
                 if tm:
@@ -192,7 +205,7 @@ def disassemble_all(exe_path: Path, exec_ranges, secs, exe_bytes: bytes, va_to_o
     desynced = sorted(v for v in (direct_calls | direct_jmps | jt_targets | data_ptr_cands) if v not in va_map and in_exec(v))
     for target_va in desynced:
         r2 = subprocess.run(
-            ["objdump", "-d", "--x86-asm-syntax=intel",
+            objdump_cmd + [
              f"--start-address=0x{target_va:x}", f"--stop-address=0x{target_va + 0x200:x}",
              str(exe_path)],
             capture_output=True, text=True, check=True,
@@ -545,22 +558,24 @@ def resolve_jump_table(raw_inner: str, valid_vas: set, exe_bytes: bytes, va_to_o
         pos = off + k * 4
         if 0 <= pos and pos + 4 <= len(exe_bytes):
             t = struct.unpack_from("<I", exe_bytes, pos)[0]
-            if t in valid_vas and fn_va <= t < fn_va + 0x20000 and t not in seen:
+            if t in valid_vas and fn_va <= t < fn_va + 0x40000 and t not in seen:
                 seen.add(t)
                 targets.append(t)
+    misses = 0
     for i in range(256):
         pos = off + i * 4
         if pos + 4 > len(exe_bytes):
             break
         t = struct.unpack_from("<I", exe_bytes, pos)[0]
-        if t in valid_vas and fn_va <= t < fn_va + 0x20000:
+        if t in valid_vas and fn_va <= t < fn_va + 0x40000:
             if t not in seen:
                 seen.add(t)
                 targets.append(t)
-        elif i == 0:
-            continue
+            misses = 0
         else:
-            break
+            misses += 1
+            if targets and ((i >= 32 and misses >= 16) or misses >= 32):
+                break
     return targets
 
 
@@ -568,7 +583,7 @@ def collect_function_insns(fva: int, insns, va_to_idx: dict, known_fns: set, exe
     start_i = va_to_idx[fva]
     visited = set()
     work = [start_i]
-    max_insns = 16384
+    max_insns = 32768
     all_vas = va_to_idx.keys()
 
     while work and len(visited) < max_insns:
@@ -582,7 +597,7 @@ def collect_function_insns(fva: int, insns, va_to_idx: dict, known_fns: set, exe
             tm = re.match(r"^0x([0-9a-fA-F]+)$", ops[0])
             if tm:
                 tva = int(tm.group(1), 16)
-                if tva in va_to_idx and tva not in known_fns and abs(tva - fva) < 0x20000:
+                if tva in va_to_idx and tva not in known_fns and abs(tva - fva) < 0x40000:
                     work.append(va_to_idx[tva])
             if i + 1 < len(insns) and insns[i + 1][0] not in known_fns:
                 work.append(i + 1)
@@ -590,7 +605,7 @@ def collect_function_insns(fva: int, insns, va_to_idx: dict, known_fns: set, exe
             tm = re.match(r"^0x([0-9a-fA-F]+)$", ops[0])
             if tm:
                 tva = int(tm.group(1), 16)
-                if tva in va_to_idx and tva not in known_fns and abs(tva - fva) < 0x20000:
+                if tva in va_to_idx and tva not in known_fns and abs(tva - fva) < 0x40000:
                     work.append(va_to_idx[tva])
             else:
                 pm = parse_mem(ops[0])
@@ -635,13 +650,112 @@ def emit_xmm_bitwise(dst: str, a_op: str, b_op: str, kind: str) -> str:
     )
 
 
-def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_vas: set, known_fns: set, iat_vas: set, exe_bytes: bytes, va_to_off):
-    lines = [f"void sub_{fn_va:08x}(GuestCtx* ctx, uint8_t* mem, HleDispatcher* hle) {{"]
+FAST_HLE_FNS = {
+    0x0042d990,  # Vec4 array zero memset
+    0x0042da40,  # sinf -> FPU st0 wrapper
+    0x0042da60,  # cosf -> FPU st0 wrapper
+    0x004763d0,  # no-op destructor
+    0x00477610,  # Vec4 zero init
+    0x004779a0,  # Vec4 copy
+    0x004779c0,  # Mat4 translation extract
+    0x00477a20,  # Vec4 set from 4 floats
+    0x00477a80,  # Vec3TransformCoord cdecl wrapper
+    0x00477a8c,  # Vec3TransformCoord
+    0x0046ff60,  # Vec4 scalar fill
+    0x0046ff80,  # Triangle cross product (b-a) x (c-a)
+    0x0046fde0,  # Vec4 + Vec4
+    0x0046fe30,  # Vec4 - Vec4
+    0x0046fe80,  # Vec4 * Vec4
+    0x004704e0,  # Mat4 partial zero init
+    0x00470c70,  # Vec3 normalize (thiscall)
+    0x00471600,  # PlaneFromPoints
+    0x004716e0,  # Plane point distance abs/norm
+    0x004757e0,  # Vec3 * scalar
+    0x00470dd0,  # Vec3 distSq
+    0x00470e20,  # Vec3 lenSq
+    0x00474fb0,  # Vec3 normalize cdecl wrapper
+    0x00474fb8,  # Vec3 normalize
+    0x00475900,  # Mat4 transpose
+    0x00476c00,  # Mat4 * Mat4
+    0x0055c390,  # CRT SSE2 powf
+    0x0055cac0,  # CRT SSE2 sincos (f64)
+    0x0055ccb0,  # CRT SSE2 sincosf (f32)
+    0x0055ce80,  # CRT SSE2 sinf
+    0x0055d040,  # CRT SSE2 cosf
+    0x0055d200,  # CRT SSE2 tanf
+    0x0055d4c0,  # CRT SSE2 acosf
+    0x0055d6f0,  # CRT SSE2 atanf
+    0x0055d910,  # CRT SSE2 cos (f64)
+    0x0055dae0,  # CRT SSE2 sin (f64)
+    0x00562ef0,  # CRT memcpy/memmove (alt)
+    0x005771e0,  # CRT memset
+    0x00577960,  # CRT memcpy/memmove
+}
+
+FULL_FLAG_KILL_MNEMS = {"add", "sub", "cmp", "and", "or", "xor", "test", "neg"}
+PARTIAL_FLAG_WRITE_MNEMS = {"inc", "dec", "shl", "sal", "shr", "sar"}
+FLAG_SAFE_PASSTHROUGH_MNEMS = {
+    "mov", "lea", "movzx", "movsx", "push", "pop", "xchg", "bswap", "not",
+    "cdq", "cwde", "cbw", "cwd", "leave", "nop", "imul",
+    "movss", "vmovss", "movsd", "vmovsd", "movaps", "movups", "movdqa", "movdqu",
+    "movd", "movq", "movlps", "movlpd", "movhps", "movhpd",
+    "addss", "subss", "mulss", "divss", "addsd", "subsd", "mulsd", "divsd",
+    "minss", "maxss", "minsd", "maxsd", "sqrtss", "sqrtsd", "rcpss", "rsqrtss",
+    "addps", "subps", "mulps", "divps", "addpd", "subpd", "mulpd", "divpd",
+    "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvtss2si", "cvttsd2si", "cvtsd2si",
+    "cvtss2sd", "cvtsd2ss", "cvtps2pd", "cvtpd2ps", "cvtdq2ps", "cvttps2dq", "cvtps2dq",
+    "xorps", "xorpd", "andps", "andpd", "andnps", "andnpd", "orps", "orpd",
+    "pxor", "por", "pand", "pandn", "shufps", "shufpd", "pshufd",
+    "unpcklps", "unpckhps", "unpcklpd", "unpckhpd",
+    "packuswb", "packssdw", "packsswb",
+    "fld", "fst", "fstp", "fild", "fist", "fistp", "fisttp",
+    "fadd", "faddp", "fsub", "fsubp", "fsubr", "fsubrp",
+    "fmul", "fmulp", "fdiv", "fdivp", "fdivr", "fdivrp",
+    "fchs", "fabs", "fsqrt", "fsin", "fcos", "fxch", "fldz", "fld1", "fldpi",
+    "fiadd", "fisub", "fisubr", "fimul", "fidiv", "fidivr",
+}
+
+_LABEL_REF_RE = re.compile(r"\bL_([0-9a-f]{8})\b")
+
+
+def _strip_dead_flags(mnem: str, line: str) -> str:
+    if mnem in ("add", "sub", "and", "or", "xor", "neg"):
+        idx = line.find(" set_flags_")
+        if idx != -1:
+            end = line.find(";", idx)
+            if end != -1:
+                return line[:idx] + line[end + 1:]
+    elif mnem in ("inc", "dec"):
+        idx = line.find(" ctx->zf = ")
+        if idx != -1:
+            end = line.rfind("}")
+            if end != -1:
+                return line[:idx] + " }"
+    elif mnem in ("shl", "sal", "shr", "sar"):
+        idx = line.find("bool ncf = ")
+        if idx != -1:
+            semi = line.find("; ", idx)
+            fidx = line.find(" set_flags_logic<", semi)
+            if semi != -1 and fidx != -1:
+                cend = line.find("ctx->cf = ncf;", fidx)
+                if cend != -1:
+                    return line[:idx] + line[semi + 2:fidx] + line[cend + len("ctx->cf = ncf;"):]
+    return line
+
+
+def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_vas: set, known_fns: set, iat_vas: set, exe_bytes: bytes, va_to_off, fn_id: int = 0):
+    sig = f"void sub_{fn_va:08x}(GuestCtx* __restrict ctx, uint8_t* __restrict mem, HleDispatcher* __restrict hle) {{"
+    if fn_va in FAST_HLE_FNS:
+        body = f"{sig}\n    ZWEINX_PROF_SCOPE({fn_id}u, 0x{fn_va:08x}u);\n    (void)hle;\n    fast_sub_{fn_va:08x}(ctx, mem);\n}}\n"
+        return body, len(fn_insns), len(fn_insns)
+
+    entry_jump = f"    goto L_{fn_va:08x};" if (fn_insns and fn_insns[0][0] != fn_va) else None
+    per_insn = []
     lifted = 0
     total = len(fn_insns)
 
     for pos_in_fn, (va, mnem, ops) in enumerate(fn_insns):
-        lines.append(f"L_{va:08x}:;")
+        lines = []
         prev_lifted = lifted
         # Strip AVX 'v' prefix for uniform 3-op / 2-op handling where applicable
         if mnem in ("nop", "int3", "wait", "fwait", "cld", "std", "clc", "stc", "pause", "mfence", "lfence", "sfence", "emms", "fninit", "finit", "fnclex", "fclex", "vzeroupper", "prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2", "ud2"):
@@ -770,13 +884,13 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
         elif mnem in ("rol", "ror", "rcr", "rcl") and len(ops) in (1, 2):
             sh = "1u" if len(ops) == 1 else f"({read_op(ops[1], 8)} & 31u)"
             if mnem == "rol":
-                lines.append(f"    {{ uint32_t r = rol32({read_op(ops[0])}, {sh}); {write_op(ops[0], 'r')} ctx->cf = (r & 1u) != 0; }}")
+                lines.append(f"    {{ uint32_t s = {sh}; if (s) {{ uint32_t r = rol32({read_op(ops[0])}, s); {write_op(ops[0], 'r')} ctx->cf = (r & 1u) != 0; }} }}")
             elif mnem == "ror":
-                lines.append(f"    {{ uint32_t r = ror32({read_op(ops[0])}, {sh}); {write_op(ops[0], 'r')} ctx->cf = (r & 0x80000000u) != 0; }}")
+                lines.append(f"    {{ uint32_t s = {sh}; if (s) {{ uint32_t r = ror32({read_op(ops[0])}, s); {write_op(ops[0], 'r')} ctx->cf = (r & 0x80000000u) != 0; }} }}")
             elif mnem == "rcr":
-                lines.append(f"    {{ uint32_t a = {read_op(ops[0])}, s = {sh}; if (s == 1u) {{ uint32_t r = (a >> 1) | (ctx->cf ? 0x80000000u : 0u); ctx->cf = (a & 1u) != 0; {write_op(ops[0], 'r')} }} else if (s) {{ uint32_t r = ror32(a, s); {write_op(ops[0], 'r')} }} }}")
+                lines.append(f"    {{ uint32_t a = {read_op(ops[0])}, s = {sh}; if (s) {{ uint64_t v = uint64_t(a) | (ctx->cf ? (1ull << 32) : 0ull); uint64_t rot = (v >> s) | (v << (33u - s)); ctx->cf = ((rot >> 32) & 1ull) != 0; uint32_t r = uint32_t(rot); {write_op(ops[0], 'r')} }} }}")
             else:
-                lines.append(f"    {{ uint32_t a = {read_op(ops[0])}, s = {sh}; if (s == 1u) {{ uint32_t r = (a << 1) | (ctx->cf ? 1u : 0u); ctx->cf = (a & 0x80000000u) != 0; {write_op(ops[0], 'r')} }} else if (s) {{ uint32_t r = rol32(a, s); {write_op(ops[0], 'r')} }} }}")
+                lines.append(f"    {{ uint32_t a = {read_op(ops[0])}, s = {sh}; if (s) {{ uint64_t v = uint64_t(a) | (ctx->cf ? (1ull << 32) : 0ull); uint64_t rot = ((v << s) | (v >> (33u - s))) & ((1ull << 33) - 1ull); ctx->cf = ((rot >> 32) & 1ull) != 0; uint32_t r = uint32_t(rot); {write_op(ops[0], 'r')} }} }}")
             lifted += 1
         elif mnem in ("shld", "shrd") and len(ops) == 3:
             fn = "shld32" if mnem == "shld" else "shrd32"
@@ -853,13 +967,19 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
         # --- SSE/SSE2/AVX scalar & packed ---
         elif mnem in ("movss", "vmovss") and len(ops) in (2, 3):
             if len(ops) == 2:
-                lines.append(f"    {write_f32(ops[0], read_f32(ops[1]))}")
+                if ops[0].startswith("xmm") and parse_mem(ops[1]):
+                    lines.append(f"    {{ XmmReg t{{}}; t.f32[0] = {read_f32(ops[1])}; {write_xmm(ops[0], 't')} }}")
+                else:
+                    lines.append(f"    {write_f32(ops[0], read_f32(ops[1]))}")
             else:
                 lines.append(f"    {{ XmmReg r = {read_xmm(ops[1])}; r.f32[0] = {read_f32(ops[2])}; {write_xmm(ops[0], 'r')} }}")
             lifted += 1
         elif mnem in ("movsd", "vmovsd") and len(ops) in (2, 3):
             if len(ops) == 2:
-                lines.append(f"    {write_f64(ops[0], read_f64(ops[1]))}")
+                if ops[0].startswith("xmm") and parse_mem(ops[1]):
+                    lines.append(f"    {{ XmmReg t{{}}; t.f64[0] = {read_f64(ops[1])}; {write_xmm(ops[0], 't')} }}")
+                else:
+                    lines.append(f"    {write_f64(ops[0], read_f64(ops[1]))}")
             else:
                 lines.append(f"    {{ XmmReg r = {read_xmm(ops[1])}; r.f64[0] = {read_f64(ops[2])}; {write_xmm(ops[0], 'r')} }}")
             lifted += 1
@@ -938,11 +1058,17 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
         elif mnem in ("cvtsi2sd", "vcvtsi2sd") and len(ops) in (2, 3):
             lines.append(f"    {write_f64(ops[0], f'static_cast<double>(int32_t({read_op(ops[-1])}))')}")
             lifted += 1
-        elif mnem in ("cvttss2si", "cvtss2si", "vcvttss2si", "vcvtss2si") and len(ops) == 2:
-            lines.append(f"    {write_op(ops[0], f'uint32_t(static_cast<int32_t>({read_f32(ops[1])}))')}")
+        elif mnem in ("cvttss2si", "vcvttss2si") and len(ops) == 2:
+            lines.append(f"    {write_op(ops[0], f'uint32_t(x86_f64_to_i32_trunc(double({read_f32(ops[1])})))')}")
             lifted += 1
-        elif mnem in ("cvttsd2si", "cvtsd2si", "vcvttsd2si", "vcvtsd2si") and len(ops) == 2:
-            lines.append(f"    {write_op(ops[0], f'uint32_t(static_cast<int32_t>({read_f64(ops[1])}))')}")
+        elif mnem in ("cvtss2si", "vcvtss2si") and len(ops) == 2:
+            lines.append(f"    {write_op(ops[0], f'uint32_t(x86_f64_to_i32_mxcsr(ctx, double({read_f32(ops[1])})))')}")
+            lifted += 1
+        elif mnem in ("cvttsd2si", "vcvttsd2si") and len(ops) == 2:
+            lines.append(f"    {write_op(ops[0], f'uint32_t(x86_f64_to_i32_trunc({read_f64(ops[1])}))')}")
+            lifted += 1
+        elif mnem in ("cvtsd2si", "vcvtsd2si") and len(ops) == 2:
+            lines.append(f"    {write_op(ops[0], f'uint32_t(x86_f64_to_i32_mxcsr(ctx, {read_f64(ops[1])}))')}")
             lifted += 1
         elif mnem in ("cvtss2sd", "vcvtss2sd") and len(ops) in (2, 3):
             lines.append(f"    {write_f64(ops[0], f'static_cast<double>({read_f32(ops[-1])})')}")
@@ -959,11 +1085,17 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
         elif mnem in ("cvtdq2ps", "vcvtdq2ps") and len(ops) == 2:
             lines.append(f"    {{ XmmReg s = {read_xmm(ops[1])}, r{{}}; for(int i=0;i<4;++i) r.f32[i] = float(s.i32[i]); {write_xmm(ops[0], 'r')} }}")
             lifted += 1
-        elif mnem in ("cvtps2dq", "cvttps2dq", "vcvtps2dq", "vcvttps2dq") and len(ops) == 2:
-            lines.append(f"    {{ XmmReg s = {read_xmm(ops[1])}, r{{}}; for(int i=0;i<4;++i) r.i32[i] = int32_t(s.f32[i]); {write_xmm(ops[0], 'r')} }}")
+        elif mnem in ("cvttps2dq", "vcvttps2dq") and len(ops) == 2:
+            lines.append(f"    {{ XmmReg s = {read_xmm(ops[1])}, r{{}}; for(int i=0;i<4;++i) r.i32[i] = x86_f64_to_i32_trunc(double(s.f32[i])); {write_xmm(ops[0], 'r')} }}")
             lifted += 1
-        elif mnem in ("cvttpd2dq", "cvtpd2dq", "vcvttpd2dq", "vcvtpd2dq") and len(ops) == 2:
-            lines.append(f"    {{ XmmReg s = {read_xmm(ops[1])}, r{{}}; r.i32[0] = int32_t(s.f64[0]); r.i32[1] = int32_t(s.f64[1]); {write_xmm(ops[0], 'r')} }}")
+        elif mnem in ("cvtps2dq", "vcvtps2dq") and len(ops) == 2:
+            lines.append(f"    {{ XmmReg s = {read_xmm(ops[1])}, r{{}}; for(int i=0;i<4;++i) r.i32[i] = x86_f64_to_i32_mxcsr(ctx, double(s.f32[i])); {write_xmm(ops[0], 'r')} }}")
+            lifted += 1
+        elif mnem in ("cvttpd2dq", "vcvttpd2dq") and len(ops) == 2:
+            lines.append(f"    {{ XmmReg s = {read_xmm(ops[1])}, r{{}}; r.i32[0] = x86_f64_to_i32_trunc(s.f64[0]); r.i32[1] = x86_f64_to_i32_trunc(s.f64[1]); {write_xmm(ops[0], 'r')} }}")
+            lifted += 1
+        elif mnem in ("cvtpd2dq", "vcvtpd2dq") and len(ops) == 2:
+            lines.append(f"    {{ XmmReg s = {read_xmm(ops[1])}, r{{}}; r.i32[0] = x86_f64_to_i32_mxcsr(ctx, s.f64[0]); r.i32[1] = x86_f64_to_i32_mxcsr(ctx, s.f64[1]); {write_xmm(ops[0], 'r')} }}")
             lifted += 1
         elif mnem in ("movaps", "movups", "movdqa", "movdqu", "movapd", "movupd", "movntdq", "movntps", "movntpd",
                       "vmovaps", "vmovups", "vmovdqa", "vmovdqu", "vmovapd", "vmovupd") and len(ops) == 2:
@@ -1037,7 +1169,9 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
             lines.append(f"    {write_xmm(ops[0], f'xmm_shufps({read_xmm(a_op)}, {read_xmm(b_op)}, {parse_imm(imm_op)}u)')}")
             lifted += 1
         elif mnem in ("punpcklbw", "punpckhbw", "punpcklwd", "punpckhwd", "punpckldq", "punpckhdq",
-                      "punpcklqdq", "punpckhqdq", "vpunpcklqdq", "unpcklps", "unpckhps", "unpcklpd", "unpckhpd", "packuswb") and len(ops) in (2, 3):
+                      "punpcklqdq", "punpckhqdq", "vpunpcklqdq", "unpcklps", "unpckhps", "unpcklpd", "unpckhpd",
+                      "vunpcklps", "vunpckhps", "vunpcklpd", "vunpckhpd",
+                      "packuswb", "packssdw", "packsswb") and len(ops) in (2, 3):
             base = mnem[1:] if mnem.startswith("v") else mnem
             fn_map = {
                 "unpcklps": "xmm_punpckldq", "unpckhps": "xmm_punpckhdq",
@@ -1047,30 +1181,55 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
             a_op, b_op = (ops[0], ops[1]) if len(ops) == 2 else (ops[1], ops[2])
             lines.append(f"    {write_xmm(ops[0], f'{fn}({read_xmm(a_op)}, {read_xmm(b_op)})')}")
             lifted += 1
-        elif mnem in ("pcmpeqb", "pcmpeqw", "pcmpeqd", "pcmpgtb", "pcmpgtw", "pcmpgtd") and len(ops) == 2:
-            suf = mnem[-1]
-            is_eq = "eq" in mnem
+        elif mnem in ("addsubps", "vaddsubps") and len(ops) in (2, 3):
+            a_op, b_op = (ops[0], ops[1]) if len(ops) == 2 else (ops[1], ops[2])
+            lines.append(f"    {{ XmmReg a = {read_xmm(a_op)}, b = {read_xmm(b_op)}, r{{}}; r.f32[0]=a.f32[0]-b.f32[0]; r.f32[1]=a.f32[1]+b.f32[1]; r.f32[2]=a.f32[2]-b.f32[2]; r.f32[3]=a.f32[3]+b.f32[3]; {write_xmm(ops[0], 'r')} }}")
+            lifted += 1
+        elif mnem in ("cmpeqps", "cmpltps", "cmpleps", "cmpunordps", "cmpneqps", "cmpnltps", "cmpnleps", "cmpordps", "cmpgtps",
+                      "vcmpeqps", "vcmpltps", "vcmpleps", "vcmpunordps", "vcmpneqps", "vcmpnltps", "vcmpnleps", "vcmpordps", "vcmpgtps") and len(ops) in (2, 3):
+            base = mnem[1:] if mnem.startswith("v") else mnem
+            a_op, b_op = (ops[0], ops[1]) if len(ops) == 2 else (ops[1], ops[2])
+            pred = {
+                "cmpeqps": "a.f32[i] == b.f32[i]",
+                "cmpltps": "a.f32[i] < b.f32[i]",
+                "cmpleps": "a.f32[i] <= b.f32[i]",
+                "cmpunordps": "(std::isnan(a.f32[i]) || std::isnan(b.f32[i]))",
+                "cmpneqps": "!(a.f32[i] == b.f32[i])",
+                "cmpnltps": "!(a.f32[i] < b.f32[i])",
+                "cmpnleps": "!(a.f32[i] <= b.f32[i])",
+                "cmpordps": "(!std::isnan(a.f32[i]) && !std::isnan(b.f32[i]))",
+                "cmpgtps": "a.f32[i] > b.f32[i]",
+            }[base]
+            lines.append(f"    {{ XmmReg a = {read_xmm(a_op)}, b = {read_xmm(b_op)}, r{{}}; for(int i=0;i<4;++i) r.u32[i] = ({pred}) ? 0xffffffffu : 0u; {write_xmm(ops[0], 'r')} }}")
+            lifted += 1
+        elif mnem in ("pcmpeqb", "pcmpeqw", "pcmpeqd", "pcmpgtb", "pcmpgtw", "pcmpgtd",
+                      "vpcmpeqb", "vpcmpeqw", "vpcmpeqd", "vpcmpgtb", "vpcmpgtw", "vpcmpgtd") and len(ops) in (2, 3):
+            base = mnem[1:] if mnem.startswith("v") else mnem
+            suf = base[-1]
+            is_eq = "eq" in base
             fld, cnt, mask = {"b": ("i8", 16, "0xffu"), "w": ("i16", 8, "0xffffu"), "d": ("i32", 4, "0xffffffffu")}[suf]
             ufld = "u" + fld[1:]
             cmp_op = "==" if is_eq else ">"
-            lines.append(f"    {{ XmmReg a = {read_xmm(ops[0])}, b = {read_xmm(ops[1])}, r{{}}; for(int i=0;i<{cnt};++i) r.{ufld}[i] = (a.{fld}[i] {cmp_op} b.{fld}[i]) ? {mask} : 0u; {write_xmm(ops[0], 'r')} }}")
+            a_op, b_op = (ops[0], ops[1]) if len(ops) == 2 else (ops[1], ops[2])
+            lines.append(f"    {{ XmmReg a = {read_xmm(a_op)}, b = {read_xmm(b_op)}, r{{}}; for(int i=0;i<{cnt};++i) r.{ufld}[i] = (a.{fld}[i] {cmp_op} b.{fld}[i]) ? {mask} : 0u; {write_xmm(ops[0], 'r')} }}")
             lifted += 1
-        elif mnem == "pmovmskb" and len(ops) == 2:
+        elif mnem in ("pmovmskb", "vpmovmskb") and len(ops) == 2:
             lines.append(f"    {write_op(ops[0], f'xmm_pmovmskb({read_xmm(ops[1])})')}")
             lifted += 1
-        elif mnem == "movmskps" and len(ops) == 2:
+        elif mnem in ("movmskps", "vmovmskps") and len(ops) == 2:
             lines.append(f"    {write_op(ops[0], f'xmm_movmskps({read_xmm(ops[1])})')}")
             lifted += 1
-        elif mnem in ("pextrw", "pextrd", "vpextrd") and len(ops) == 3:
+        elif mnem in ("pextrw", "pextrd", "vpextrd", "vpextrw") and len(ops) == 3:
             idx = parse_imm(ops[2])
             if "w" in mnem:
                 lines.append(f"    {write_op(ops[0], f'uint32_t(({read_xmm(ops[1])}).u16[{idx & 7}])')}")
             else:
                 lines.append(f"    {write_op(ops[0], f'({read_xmm(ops[1])}).u32[{idx & 3}]')}")
             lifted += 1
-        elif mnem == "pinsrw" and len(ops) == 3:
-            idx = parse_imm(ops[2]) & 7
-            lines.append(f"    {{ XmmReg r = {read_xmm(ops[0])}; r.u16[{idx}] = uint16_t({read_op(ops[1])} & 0xffffu); {write_xmm(ops[0], 'r')} }}")
+        elif mnem in ("pinsrw", "vpinsrw") and len(ops) in (3, 4):
+            sx, sr, simm = (ops[0], ops[1], ops[2]) if len(ops) == 3 else (ops[1], ops[2], ops[3])
+            idx = parse_imm(simm) & 7
+            lines.append(f"    {{ XmmReg r = {read_xmm(sx)}; r.u16[{idx}] = uint16_t({read_op(sr)} & 0xffffu); {write_xmm(ops[0], 'r')} }}")
             lifted += 1
         # --- x87 FPU ---
         elif mnem == "fld" and len(ops) == 1:
@@ -1094,16 +1253,26 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
                 else:
                     lines.append(f"    ctx->fpu_push(double(int32_t(mem_r32(mem, {pm[2]}))));")
                 lifted += 1
-        elif mnem in ("fist", "fistp", "fisttp") and len(ops) == 1:
+        elif mnem in ("fist", "fistp") and len(ops) == 1:
             pm = parse_mem(ops[0])
-            val_call = "ctx->fpu_pop()" if mnem in ("fistp", "fisttp") else "ctx->fpu_st(0)"
+            val_call = "ctx->fpu_pop()" if mnem == "fistp" else "ctx->fpu_st(0)"
             if pm:
                 if pm[0] == "word":
-                    lines.append(f"    mem_w16(mem, {pm[2]}, uint16_t(int16_t({val_call})));")
+                    lines.append(f"    mem_w16(mem, {pm[2]}, uint16_t(x86_fist16(ctx, {val_call})));")
                 elif pm[0] == "qword":
-                    lines.append(f"    mem_w64(mem, {pm[2]}, uint64_t(int64_t({val_call})));")
+                    lines.append(f"    mem_w64(mem, {pm[2]}, uint64_t(x86_fist64(ctx, {val_call})));")
                 else:
-                    lines.append(f"    mem_w32(mem, {pm[2]}, uint32_t(int32_t({val_call})));")
+                    lines.append(f"    mem_w32(mem, {pm[2]}, uint32_t(x86_fist32(ctx, {val_call})));")
+                lifted += 1
+        elif mnem == "fisttp" and len(ops) == 1:
+            pm = parse_mem(ops[0])
+            if pm:
+                if pm[0] == "word":
+                    lines.append(f"    mem_w16(mem, {pm[2]}, uint16_t(int16_t(ctx->fpu_pop())));")
+                elif pm[0] == "qword":
+                    lines.append(f"    mem_w64(mem, {pm[2]}, uint64_t(int64_t(ctx->fpu_pop())));")
+                else:
+                    lines.append(f"    mem_w32(mem, {pm[2]}, uint32_t(x86_f64_to_i32_trunc(ctx->fpu_pop())));")
                 lifted += 1
         elif mnem in ("fst", "fstp") and len(ops) == 1:
             pm = parse_mem(ops[0])
@@ -1218,10 +1387,13 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
             lines.append("    ctx->fpu_st(0) = std::ldexp(ctx->fpu_st(0), int(std::trunc(ctx->fpu_st(1))));")
             lifted += 1
         elif mnem == "frndint":
-            lines.append("    ctx->fpu_st(0) = std::nearbyint(ctx->fpu_st(0));")
+            lines.append("    ctx->fpu_st(0) = x86_fpu_round(ctx, ctx->fpu_st(0));")
             lifted += 1
-        elif mnem in ("fprem", "fprem1"):
-            lines.append("    ctx->fpu_st(0) = std::fmod(ctx->fpu_st(0), ctx->fpu_st(1));")
+        elif mnem == "fprem":
+            lines.append("    ctx->fpu_st(0) = x86_fprem(ctx, ctx->fpu_st(0), ctx->fpu_st(1), false);")
+            lifted += 1
+        elif mnem == "fprem1":
+            lines.append("    ctx->fpu_st(0) = x86_fprem(ctx, ctx->fpu_st(0), ctx->fpu_st(1), true);")
             lifted += 1
         elif mnem == "ftst":
             lines.append("    set_flags_fcom(ctx, ctx->fpu_st(0), 0.0);")
@@ -1265,8 +1437,12 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
                 tva = int(tm.group(1), 16)
                 if tva in local_vas:
                     lines.append(f"    if ({JCC_COND[mnem]}) goto L_{tva:08x};")
+                elif tva in FAST_HLE_FNS:
+                    lines.append(f"    if ({JCC_COND[mnem]}) {{ fast_sub_{tva:08x}(ctx, mem); return; }}")
+                elif tva in known_fns:
+                    lines.append(f"    if ({JCC_COND[mnem]}) {{ sub_{tva:08x}(ctx, mem, hle); return; }}")
                 else:
-                    lines.append(f"    if ({JCC_COND[mnem]}) {{ hle->dispatch_indirect(*ctx, 0x{tva:08x}u); return; }}")
+                    lines.append(f"    if ({JCC_COND[mnem]}) {{ ctx->tail_target = 0x{tva:08x}u; return; }}")
                 lifted += 1
         elif mnem == "jmp" and len(ops) == 1:
             tm = re.match(r"^0x([0-9a-fA-F]+)$", ops[0])
@@ -1274,10 +1450,12 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
                 tva = int(tm.group(1), 16)
                 if tva in local_vas:
                     lines.append(f"    goto L_{tva:08x};")
+                elif tva in FAST_HLE_FNS:
+                    lines.append(f"    fast_sub_{tva:08x}(ctx, mem); return;")
                 elif tva in known_fns:
                     lines.append(f"    sub_{tva:08x}(ctx, mem, hle); return;")
                 else:
-                    lines.append(f"    hle->dispatch_indirect(*ctx, 0x{tva:08x}u); return;")
+                    lines.append(f"    ctx->tail_target = 0x{tva:08x}u; return;")
                 lifted += 1
             else:
                 pm = parse_mem(ops[0])
@@ -1286,23 +1464,32 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
                     if slot_va in iat_vas:
                         lines.append(f"    hle->dispatch_import(*ctx, 0x{slot_va:08x}u); return;")
                     else:
-                        lines.append(f"    hle->dispatch_indirect(*ctx, mem_r32(mem, 0x{slot_va:08x}u)); return;")
+                        lines.append(f"    ctx->tail_target = mem_r32(mem, 0x{slot_va:08x}u); return;")
                 elif pm:
                     jt_targets = resolve_jump_table(pm[3], local_vas, exe_bytes, va_to_off, fn_va)
                     if jt_targets:
                         cases = " ".join(f"case 0x{t:08x}u: goto L_{t:08x};" for t in jt_targets)
-                        lines.append(f"    switch (uint32_t jt = {read_op(ops[0])}) {{ {cases} default: hle->dispatch_indirect(*ctx, jt); return; }}")
+                        lines.append(f"    switch (uint32_t jt = {read_op(ops[0])}) {{ {cases} default: ctx->tail_target = jt; return; }}")
                     else:
-                        lines.append(f"    hle->dispatch_indirect(*ctx, {read_op(ops[0])}); return;")
+                        lines.append(f"    ctx->tail_target = {read_op(ops[0])}; return;")
                 else:
-                    lines.append(f"    hle->dispatch_indirect(*ctx, {read_op(ops[0])}); return;")
+                    lines.append(f"    ctx->tail_target = {read_op(ops[0])}; return;")
                 lifted += 1
         elif mnem == "call" and len(ops) == 1:
             tm = re.match(r"^0x([0-9a-fA-F]+)$", ops[0])
             if tm:
                 tva = int(tm.group(1), 16)
-                if tva in known_fns:
-                    lines.append(f"    push32(ctx, mem, 0x{va:08x}u); sub_{tva:08x}(ctx, mem, hle); if (ctx->halted) return;")
+                if tva in FAST_HLE_FNS:
+                    if tva != 0x004763d0:
+                        lines.append(f"    fast_inline_sub_{tva:08x}(ctx, mem);")
+                elif tva == 0x004a8a6c:
+                    lines.append(f"    if (mem_r32(mem, uint32_t((ctx->eax << 10) + 4u * ctx->edx + 0x2d6fe40u)) == ctx->ecx) {{ ctx->eax = 0u; ctx->ecx = ctx->esi; set_flags_logic<uint32_t>(ctx, 0u); }} else {{ push32(ctx, mem, 0x{va:08x}u); call_recomp(&sub_004a8a6c, ctx, mem, hle); if (ctx->halted) return; }}")
+                elif tva == 0x004a8adc:
+                    lines.append(f"    if (mem_r32(mem, uint32_t((ctx->eax << 10) + 4u * ctx->edx + 0x2d74040u)) == ctx->ecx) {{ ctx->eax = 0u; ctx->ecx = ctx->esi; set_flags_logic<uint32_t>(ctx, 0u); }} else {{ push32(ctx, mem, 0x{va:08x}u); call_recomp(&sub_004a8adc, ctx, mem, hle); if (ctx->halted) return; }}")
+                elif tva == 0x004a8b78:
+                    lines.append(f"    if (mem_r32(mem, uint32_t(4u * ctx->eax + 0x2d6fa40u)) == ctx->edx) {{ ctx->eax = 0u; ctx->ecx = ctx->esi; set_flags_logic<uint32_t>(ctx, 0u); }} else {{ push32(ctx, mem, 0x{va:08x}u); call_recomp(&sub_004a8b78, ctx, mem, hle); if (ctx->halted) return; }}")
+                elif tva in known_fns:
+                    lines.append(f"    push32(ctx, mem, 0x{va:08x}u); call_recomp(&sub_{tva:08x}, ctx, mem, hle); if (ctx->halted) return;")
                 else:
                     lines.append(f"    push32(ctx, mem, 0x{va:08x}u); hle->dispatch_indirect(*ctx, 0x{tva:08x}u); if (ctx->halted) return;")
                 lifted += 1
@@ -1315,7 +1502,8 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
                     else:
                         lines.append(f"    push32(ctx, mem, 0x{va:08x}u); hle->dispatch_indirect(*ctx, mem_r32(mem, 0x{slot_va:08x}u)); if (ctx->halted) return;")
                 else:
-                    lines.append(f"    push32(ctx, mem, 0x{va:08x}u); hle->dispatch_indirect(*ctx, {read_op(ops[0])}); if (ctx->halted) return;")
+                    # Evaluate target before push32 so call [esp + disp] reads pre-push stack slot.
+                    lines.append(f"    {{ uint32_t ct = {read_op(ops[0])}; push32(ctx, mem, 0x{va:08x}u); hle->dispatch_indirect(*ctx, ct); if (ctx->halted) return; }}")
                 lifted += 1
         elif mnem in ("ret", "rep_ret", "repz_ret", "repe_ret"):
             imm = parse_imm(ops[0]) if ops else 0
@@ -1330,7 +1518,7 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
             lines.append(f"    {{ XmmReg s = {read_xmm(ops[1])}, r{{}}; for(int i=0;i<4;++i) r.f32[i] = 1.0f / s.f32[i]; {write_xmm(ops[0], 'r')} }}")
             lifted += 1
         elif mnem == "roundsd" and len(ops) == 3:
-            lines.append(f"    {write_f64(ops[0], f'std::nearbyint({read_f64(ops[1])})')}")
+            lines.append(f"    {write_f64(ops[0], f'x86_round_imm(ctx, {read_f64(ops[1])}, {parse_imm(ops[2])}u)')}")
             lifted += 1
         elif mnem == "shufpd" and len(ops) == 3:
             imm = parse_imm(ops[2])
@@ -1346,24 +1534,24 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
         elif mnem in ("repe_cmpsw", "repz_cmpsw", "rep_cmpsw"):
             lines.append("    { uint32_t d = ctx->df ? uint32_t(-2) : 2u; while (ctx->ecx) { uint16_t a = mem_r16(mem, ctx->esi), b = mem_r16(mem, ctx->edi); ctx->esi += d; ctx->edi += d; --ctx->ecx; set_flags_sub<uint16_t>(ctx, a, b, uint16_t(a - b)); if (!ctx->zf) break; } }")
             lifted += 1
-        # --- String ops (DF-aware) ---
+        # --- String ops (DF-aware, block fast-path for forward non-self-overlapping ops) ---
         elif mnem == "rep_movsd":
-            lines.append("    { uint32_t d = ctx->df ? uint32_t(-4) : 4u; while (ctx->ecx) { mem_w32(mem, ctx->edi, mem_r32(mem, ctx->esi)); ctx->esi += d; ctx->edi += d; --ctx->ecx; } }")
+            lines.append("    { uint32_t c = ctx->ecx; if (c) { uint64_t nb = uint64_t(c) * 4ull; if (!ctx->df && nb <= GuestArena::kArenaSize && guest_in_bounds(ctx->edi, uint32_t(nb)) && guest_in_bounds(ctx->esi, uint32_t(nb)) && (ctx->edi <= ctx->esi || uint64_t(ctx->edi) >= uint64_t(ctx->esi) + nb)) { std::memmove(guest_ptr(mem, ctx->edi), guest_ptr(mem, ctx->esi), size_t(nb)); ctx->esi += uint32_t(nb); ctx->edi += uint32_t(nb); ctx->ecx = 0u; } else { uint32_t d = ctx->df ? uint32_t(-4) : 4u; while (ctx->ecx) { mem_w32(mem, ctx->edi, mem_r32(mem, ctx->esi)); ctx->esi += d; ctx->edi += d; --ctx->ecx; } } } }")
             lifted += 1
         elif mnem == "rep_movsw":
-            lines.append("    { uint32_t d = ctx->df ? uint32_t(-2) : 2u; while (ctx->ecx) { mem_w16(mem, ctx->edi, mem_r16(mem, ctx->esi)); ctx->esi += d; ctx->edi += d; --ctx->ecx; } }")
+            lines.append("    { uint32_t c = ctx->ecx; if (c) { uint64_t nb = uint64_t(c) * 2ull; if (!ctx->df && nb <= GuestArena::kArenaSize && guest_in_bounds(ctx->edi, uint32_t(nb)) && guest_in_bounds(ctx->esi, uint32_t(nb)) && (ctx->edi <= ctx->esi || uint64_t(ctx->edi) >= uint64_t(ctx->esi) + nb)) { std::memmove(guest_ptr(mem, ctx->edi), guest_ptr(mem, ctx->esi), size_t(nb)); ctx->esi += uint32_t(nb); ctx->edi += uint32_t(nb); ctx->ecx = 0u; } else { uint32_t d = ctx->df ? uint32_t(-2) : 2u; while (ctx->ecx) { mem_w16(mem, ctx->edi, mem_r16(mem, ctx->esi)); ctx->esi += d; ctx->edi += d; --ctx->ecx; } } } }")
             lifted += 1
         elif mnem == "rep_movsb":
-            lines.append("    { uint32_t d = ctx->df ? uint32_t(-1) : 1u; while (ctx->ecx) { mem_w8(mem, ctx->edi, mem_r8(mem, ctx->esi)); ctx->esi += d; ctx->edi += d; --ctx->ecx; } }")
+            lines.append("    { uint32_t c = ctx->ecx; if (c) { if (!ctx->df && guest_in_bounds(ctx->edi, c) && guest_in_bounds(ctx->esi, c) && (ctx->edi <= ctx->esi || uint64_t(ctx->edi) >= uint64_t(ctx->esi) + c)) { std::memmove(guest_ptr(mem, ctx->edi), guest_ptr(mem, ctx->esi), size_t(c)); ctx->esi += c; ctx->edi += c; ctx->ecx = 0u; } else { uint32_t d = ctx->df ? uint32_t(-1) : 1u; while (ctx->ecx) { mem_w8(mem, ctx->edi, mem_r8(mem, ctx->esi)); ctx->esi += d; ctx->edi += d; --ctx->ecx; } } } }")
             lifted += 1
         elif mnem == "rep_stosd":
-            lines.append("    { uint32_t d = ctx->df ? uint32_t(-4) : 4u; while (ctx->ecx) { mem_w32(mem, ctx->edi, ctx->eax); ctx->edi += d; --ctx->ecx; } }")
+            lines.append("    { uint32_t c = ctx->ecx; if (c) { uint64_t nb = uint64_t(c) * 4ull; if (!ctx->df && nb <= GuestArena::kArenaSize && guest_in_bounds(ctx->edi, uint32_t(nb))) { uint8_t* p = guest_ptr(mem, ctx->edi); if (ctx->eax == 0u) { std::memset(p, 0, size_t(nb)); } else { uint32_t v = ctx->eax; for (uint32_t i = 0; i < c; ++i) std::memcpy(p + size_t(i) * 4u, &v, 4u); } ctx->edi += uint32_t(nb); ctx->ecx = 0u; } else { uint32_t d = ctx->df ? uint32_t(-4) : 4u; while (ctx->ecx) { mem_w32(mem, ctx->edi, ctx->eax); ctx->edi += d; --ctx->ecx; } } } }")
             lifted += 1
         elif mnem == "rep_stosw":
-            lines.append("    { uint32_t d = ctx->df ? uint32_t(-2) : 2u; while (ctx->ecx) { mem_w16(mem, ctx->edi, uint16_t(ctx->eax)); ctx->edi += d; --ctx->ecx; } }")
+            lines.append("    { uint32_t c = ctx->ecx; if (c) { uint64_t nb = uint64_t(c) * 2ull; if (!ctx->df && nb <= GuestArena::kArenaSize && guest_in_bounds(ctx->edi, uint32_t(nb))) { uint8_t* p = guest_ptr(mem, ctx->edi); uint16_t v = uint16_t(ctx->eax); if (v == 0u) { std::memset(p, 0, size_t(nb)); } else { for (uint32_t i = 0; i < c; ++i) std::memcpy(p + size_t(i) * 2u, &v, 2u); } ctx->edi += uint32_t(nb); ctx->ecx = 0u; } else { uint32_t d = ctx->df ? uint32_t(-2) : 2u; while (ctx->ecx) { mem_w16(mem, ctx->edi, uint16_t(ctx->eax)); ctx->edi += d; --ctx->ecx; } } } }")
             lifted += 1
         elif mnem == "rep_stosb":
-            lines.append("    { uint32_t d = ctx->df ? uint32_t(-1) : 1u; while (ctx->ecx) { mem_w8(mem, ctx->edi, uint8_t(ctx->eax)); ctx->edi += d; --ctx->ecx; } }")
+            lines.append("    { uint32_t c = ctx->ecx; if (c) { if (!ctx->df && guest_in_bounds(ctx->edi, c)) { std::memset(guest_ptr(mem, ctx->edi), uint8_t(ctx->eax), size_t(c)); ctx->edi += c; ctx->ecx = 0u; } else { uint32_t d = ctx->df ? uint32_t(-1) : 1u; while (ctx->ecx) { mem_w8(mem, ctx->edi, uint8_t(ctx->eax)); ctx->edi += d; --ctx->ecx; } } } }")
             lifted += 1
         elif mnem == "stosd":
             lines.append("    { mem_w32(mem, ctx->edi, ctx->eax); ctx->edi += ctx->df ? uint32_t(-4) : 4u; }")
@@ -1433,15 +1621,63 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
             next_global = ordered_indices[pos_in_fn + 1] if pos_in_fn + 1 < len(ordered_indices) else -1
             if cur_global + 1 != next_global and cur_global + 1 < len(all_insns):
                 nva = all_insns[cur_global + 1][0]
-                if nva in known_fns:
-                    lines.append(f"    sub_{nva:08x}(ctx, mem, hle); return;")
-                elif nva in local_vas:
+                if nva in local_vas:
                     lines.append(f"    goto L_{nva:08x};")
+                elif nva in FAST_HLE_FNS:
+                    lines.append(f"    fast_sub_{nva:08x}(ctx, mem); return;")
+                elif nva in known_fns:
+                    lines.append(f"    sub_{nva:08x}(ctx, mem, hle); return;")
                 else:
-                    lines.append(f"    hle->dispatch_indirect(*ctx, 0x{nva:08x}u); return;")
+                    lines.append(f"    ctx->tail_target = 0x{nva:08x}u; return;")
 
-    lines.append("}")
-    return "\n".join(lines) + "\n", lifted, total
+        per_insn.append((va, mnem, lines))
+
+    # Collect actually referenced labels inside this function.
+    ref_labels = set()
+    if entry_jump is not None:
+        ref_labels.add(fn_va)
+    for _, _, ilines in per_insn:
+        for ln in ilines:
+            for m in _LABEL_REF_RE.finditer(ln):
+                ref_labels.add(int(m.group(1), 16))
+
+    # Conservative backward dead-flag liveness within each straight-line basic block.
+    n = len(per_insn)
+    flags_needed = [True] * n
+    flags_live = True
+    for i in range(n - 1, -1, -1):
+        if i + 1 < n:
+            if ordered_indices[i + 1] != ordered_indices[i] + 1:
+                flags_live = True
+            elif per_insn[i + 1][0] in ref_labels:
+                flags_live = True
+        va_i, mnem_i, ilines_i = per_insn[i]
+        flags_needed[i] = flags_live
+        if len(ilines_i) > 1:
+            # Explicit discontinuity fallthrough appended -> conservative.
+            flags_live = True
+        elif mnem_i in FULL_FLAG_KILL_MNEMS:
+            flags_live = False
+        elif mnem_i in PARTIAL_FLAG_WRITE_MNEMS or mnem_i in FLAG_SAFE_PASSTHROUGH_MNEMS:
+            pass
+        else:
+            flags_live = True
+
+    out_lines = [sig, f"    ZWEINX_PROF_SCOPE({fn_id}u, 0x{fn_va:08x}u);"]
+    if entry_jump is not None:
+        out_lines.append(entry_jump)
+    for i, (va_i, mnem_i, ilines_i) in enumerate(per_insn):
+        if va_i in ref_labels:
+            out_lines.append(f"L_{va_i:08x}:;")
+        if fn_va == 0x00457960 and va_i == 0x00457ee0:
+            out_lines.append("    if (fast_sub_00457960_skip_spheres(ctx, mem)) goto L_00458eee;")
+        if not flags_needed[i] and ilines_i and (mnem_i in FULL_FLAG_KILL_MNEMS or mnem_i in PARTIAL_FLAG_WRITE_MNEMS):
+            out_lines.append(_strip_dead_flags(mnem_i, ilines_i[0]))
+            out_lines.extend(ilines_i[1:])
+        else:
+            out_lines.extend(ilines_i)
+    out_lines.append("}")
+    return "\n".join(out_lines) + "\n", lifted, total
 
 
 def main():
@@ -1470,12 +1706,14 @@ def main():
     header_decls = [
         "#pragma once",
         '#include "runtime/guest_cpu.hpp"',
+        '#include "runtime/recomp_fastmath.hpp"',
+        '#include "runtime/recomp_profiler.hpp"',
         "namespace zweinx::recomp {",
         "using namespace zweinx::runtime;",
         "void register_all_functions(HleDispatcher& hle);",
     ]
     for fva in fn_starts:
-        header_decls.append(f"void sub_{fva:08x}(GuestCtx* ctx, uint8_t* mem, HleDispatcher* hle);")
+        header_decls.append(f"void sub_{fva:08x}(GuestCtx* __restrict ctx, uint8_t* __restrict mem, HleDispatcher* __restrict hle);")
     header_decls.append("} // namespace zweinx::recomp")
     (args.out_dir / "recomp_funcs.hpp").write_text("\n".join(header_decls) + "\n", encoding="utf-8")
 
@@ -1493,7 +1731,7 @@ def main():
         for bi, fva in enumerate(batch):
             ordered, fn_slice = collect_function_insns(fva, insns, va_to_idx, known_fns, exe_bytes, va_to_off)
             local_vas = {v for v, _, _ in fn_slice}
-            code, lft, tot = lift_function_body(fva, ordered, fn_slice, insns, local_vas, known_fns, iat_vas, exe_bytes, va_to_off)
+            code, lft, tot = lift_function_body(fva, ordered, fn_slice, insns, local_vas, known_fns, iat_vas, exe_bytes, va_to_off, ci + bi)
             body.append(code)
             total_lifted += lft
             total_insns += tot

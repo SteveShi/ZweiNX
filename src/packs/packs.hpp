@@ -24,6 +24,7 @@ struct Mmv3Frame {
 };
 
 uint32_t exec_unpack(const uint8_t* src, size_t src_size, std::vector<uint8_t>& out);
+uint32_t exec_unpack_into(const uint8_t* src, size_t src_size, uint8_t* dst, size_t dst_cap);
 
 bool bmp_load_iti(const std::string& path, ItiImage& out, bool load_raw_tail = false);
 
@@ -37,7 +38,6 @@ public:
 
     bool open(const std::string& path);
     void close();
-    bool seek_frame_table();
     bool decode_next_frame(Mmv3Frame& out);
 
 private:

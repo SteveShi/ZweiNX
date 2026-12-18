@@ -2,6 +2,7 @@
 
 #include "rhi/rhi.hpp"
 
+#include <array>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -16,6 +17,7 @@ public:
     ~GlBackend() override;
 
     bool init(uint32_t width, uint32_t height) override;
+    bool needs_rtt_y_flip() const override { return true; }
     void shutdown() override;
     void begin_frame() override;
     void end_frame_and_present() override;
@@ -29,6 +31,7 @@ public:
 
     TextureHandle create_texture(uint32_t width, uint32_t height, TextureFormat fmt, bool render_target) override;
     void update_texture(TextureHandle h, const void* data, size_t size) override;
+    bool read_texture(TextureHandle h, uint8_t* rgba_out, size_t size) override;
     void destroy_texture(TextureHandle h) override;
     void set_render_target(TextureHandle color, TextureHandle depth) override;
 
@@ -39,8 +42,12 @@ public:
 
     void set_blend_state(const BlendState& state) override;
     void set_depth_state(const DepthState& state) override;
+    void set_cull_mode(uint8_t d3d_cull_mode, bool flip_winding = false) override;
     void bind_texture(uint32_t stage, TextureHandle tex) override;
-    void draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count) override;
+    void set_sampler_wrap(uint32_t stage, bool clamp_u, bool clamp_v) override;
+    void draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count,
+                      uint32_t start_index = 0, int32_t base_vertex = 0,
+                      VertexLayout layout = VertexLayout::UiSimple, bool index_32bit = false) override;
 
     bool save_framebuffer_ppm(const std::string& path) const;
 
@@ -56,6 +63,8 @@ private:
         uint32_t depth_rbo = 0;
         uint32_t width = 0;
         uint32_t height = 0;
+        bool opaque_alpha = false;
+        TextureFormat fmt = TextureFormat::RGBA8;
     };
 
     bool hidden_window_ = true;
@@ -65,17 +74,32 @@ private:
     void* gl_ctx_ = nullptr;
     uint32_t default_vao_ = 0;
     uint32_t default_prog_ = 0;
+    uint32_t active_prog_ = 0;
+    uint32_t vs_ubo_ = 0;
+    uint32_t ps_ubo_ = 0;
+    bool vs_consts_dirty_ = true;
+    bool ps_consts_dirty_ = true;
+    bool depth_write_enabled_ = true;
     uint32_t offscreen_fbo_ = 0;
     uint32_t active_fbo_ = 0;
     uint32_t offscreen_color_ = 0;
     uint32_t offscreen_depth_ = 0;
     uint32_t white_tex_ = 0;
+    TextureHandle active_rt_ = 0;
+    std::array<TextureHandle, 8> bound_tex_{};
+    uint32_t self_copy_tex_ = 0;
+    uint32_t self_copy_fbo_ = 0;
+    uint32_t self_copy_w_ = 0;
+    uint32_t self_copy_h_ = 0;
 
     uint32_t next_handle_ = 1;
     std::unordered_map<uint32_t, GlBuffer> buffers_;
     std::unordered_map<uint32_t, GlTexture> textures_;
+    std::unordered_map<uint64_t, uint32_t> shader_progs_;
     std::vector<float> vs_consts_;
     std::vector<float> ps_consts_;
+    std::array<bool, 8> clamp_u_{};
+    std::array<bool, 8> clamp_v_{};
 };
 
 } // namespace zweinx::rhi

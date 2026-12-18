@@ -8,7 +8,6 @@ namespace zweinx::rhi {
 using BufferHandle = uint32_t;
 using TextureHandle = uint32_t;
 using ShaderHandle = uint32_t;
-using RenderTargetHandle = uint32_t;
 
 enum class TextureFormat : uint8_t {
     RGBA8 = 0,
@@ -18,6 +17,7 @@ enum class TextureFormat : uint8_t {
     DXT3 = 4,
     DXT5 = 5,
     D24S8 = 6,
+    RGBX8 = 7,
 };
 
 enum class PrimitiveTopology : uint8_t {
@@ -25,6 +25,12 @@ enum class PrimitiveTopology : uint8_t {
     TriangleStrip = 1,
     TriangleFan = 2,
     LineList = 3,
+};
+
+enum class VertexLayout : uint8_t {
+    UiSimple = 0,
+    Mesh7Vec4 = 1,
+    Quad4Uv = 2,
 };
 
 struct BlendState {
@@ -54,6 +60,8 @@ public:
     virtual ~Backend() = default;
 
     virtual bool init(uint32_t width, uint32_t height) = 0;
+    // OpenGL FBOs place texture v=0 at NDC y=-1 (bottom), whereas Deko3d OriginUpperLeft places v=0 at NDC y=+1 (top).
+    virtual bool needs_rtt_y_flip() const { return false; }
     virtual void shutdown() = 0;
     virtual void begin_frame() = 0;
     virtual void end_frame_and_present() = 0;
@@ -67,6 +75,9 @@ public:
 
     virtual TextureHandle create_texture(uint32_t width, uint32_t height, TextureFormat fmt, bool render_target) = 0;
     virtual void update_texture(TextureHandle h, const void* data, size_t size) = 0;
+    virtual bool read_texture(TextureHandle h, uint8_t* rgba_out, size_t size) {
+        (void)h; (void)rgba_out; (void)size; return false;
+    }
     virtual void destroy_texture(TextureHandle h) = 0;
     virtual void set_render_target(TextureHandle color, TextureHandle depth) = 0;
 
@@ -77,8 +88,17 @@ public:
 
     virtual void set_blend_state(const BlendState& state) = 0;
     virtual void set_depth_state(const DepthState& state) = 0;
+    virtual void set_cull_mode(uint8_t d3d_cull_mode, bool flip_winding = false) {
+        (void)d3d_cull_mode; (void)flip_winding;
+    }
     virtual void bind_texture(uint32_t stage, TextureHandle tex) = 0;
-    virtual void draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count) = 0;
+    virtual void set_sampler_wrap(uint32_t stage, bool clamp_u, bool clamp_v) {
+        (void)stage; (void)clamp_u; (void)clamp_v;
+    }
+    virtual void draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count,
+                              uint32_t start_index = 0, int32_t base_vertex = 0,
+                              VertexLayout layout = VertexLayout::UiSimple, bool index_32bit = false) = 0;
+    virtual void add_d3d9_cpu_ns(uint64_t /*ns*/) {}
 };
 
 } // namespace zweinx::rhi

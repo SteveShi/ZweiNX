@@ -1,8 +1,14 @@
+#include "hle/d3d9_hle.hpp"
+#include "hle/win32_hle.hpp"
 #include "packs/packs.hpp"
+#include "runtime/dsound_mixer.hpp"
 #include "runtime/guest_arena.hpp"
+#include "runtime/guest_cpu.hpp"
+#include "runtime/recomp_fastmath.hpp"
 #include "runtime/vfs.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -253,6 +259,284 @@ int main(int argc, char** argv) {
     assert(decoded_frames == 2);
     std::cout << "[PASS] MMV3 decoded " << decoded_frames << " real MJPEG frames ("
               << frame.width << "x" << frame.height << " RGB565)\n";
+
+    // 5. Real DirectSound HLE + Mixer integration test:
+    //    - IEEE float32 WAV (wFormatTag=3, 32-bit, like ZSE_0141.itm)
+    //    - DuplicateSoundBuffer refcounted lifetime when orig is evicted/released while dup plays
+    //    - GetVolume / GetPan / GetFrequency & SetFrequency(0) restore
+    {
+        zweinx::hle::D3D9Hle d3d9(arena, nullptr);
+        zweinx::hle::Win32Hle win32(arena, vfs, d3d9);
+        win32.bind_imports_from_arena();
+
+        uint8_t* mem = arena.ptr(zweinx::runtime::GuestArena::kArenaBase);
+        zweinx::runtime::GuestCtx ctx{};
+        ctx.esp = zweinx::runtime::GuestArena::kStackTop - 0x400u;
+
+        auto call_com = [&](uint32_t obj_va, uint32_t slot, std::initializer_list<uint32_t> args) -> uint32_t {
+            const uint32_t vtbl = zweinx::runtime::mem_r32(mem, obj_va);
+            const uint32_t fn_va = zweinx::runtime::mem_r32(mem, vtbl + slot * 4u);
+            std::vector<uint32_t> a(args);
+            for (auto it = a.rbegin(); it != a.rend(); ++it) {
+                zweinx::runtime::push32(&ctx, mem, *it);
+            }
+            zweinx::runtime::push32(&ctx, mem, obj_va);
+            zweinx::runtime::push32(&ctx, mem, 0x00401000u);
+            win32.dispatch_indirect(ctx, fn_va);
+            return ctx.eax;
+        };
+
+        // Create IDirectSound via DSOUND.dll ordinal #1 (DirectSoundCreate)
+        uint32_t dsound_iat_va = 0;
+        for (const auto& imp : arena.imports()) {
+            if (imp.dll_name == "DSOUND.dll" && imp.by_ordinal && imp.ordinal == 1) {
+                dsound_iat_va = imp.iat_va;
+                break;
+            }
+        }
+        assert(dsound_iat_va != 0);
+        const uint32_t p_ds_out = arena.guest_heap_alloc(16, 16);
+        const uint32_t dsound_stub = zweinx::runtime::mem_r32(mem, dsound_iat_va);
+        zweinx::runtime::push32(&ctx, mem, 0u);
+        zweinx::runtime::push32(&ctx, mem, p_ds_out);
+        zweinx::runtime::push32(&ctx, mem, 0u);
+        zweinx::runtime::push32(&ctx, mem, 0x00401000u);
+        win32.dispatch_indirect(ctx, dsound_stub);
+        assert(ctx.eax == 0u);
+        const uint32_t ds_va = zweinx::runtime::mem_r32(mem, p_ds_out);
+        assert(ds_va != 0u);
+
+        // Build DSBUFFERDESC + WAVEFORMATEX for 48kHz mono 32-bit IEEE float (wFormatTag=3)
+        constexpr uint32_t kNumFrames = 256u;
+        constexpr uint32_t kBufBytes = kNumFrames * 4u;
+        const uint32_t wfx_va = arena.guest_heap_alloc(32, 16);
+        zweinx::runtime::mem_w16(mem, wfx_va + 0u, 3u);          // WAVE_FORMAT_IEEE_FLOAT
+        zweinx::runtime::mem_w16(mem, wfx_va + 2u, 1u);          // mono
+        zweinx::runtime::mem_w32(mem, wfx_va + 4u, 48000u);      // 48kHz
+        zweinx::runtime::mem_w32(mem, wfx_va + 8u, 48000u * 4u); // nAvgBytesPerSec
+        zweinx::runtime::mem_w16(mem, wfx_va + 12u, 4u);         // nBlockAlign
+        zweinx::runtime::mem_w16(mem, wfx_va + 14u, 32u);        // wBitsPerSample
+        zweinx::runtime::mem_w16(mem, wfx_va + 16u, 0u);         // cbSize
+
+        const uint32_t desc_va = arena.guest_heap_alloc(32, 16);
+        zweinx::runtime::mem_w32(mem, desc_va + 0u, 20u);
+        zweinx::runtime::mem_w32(mem, desc_va + 4u, 0x000000e0u); // CTRL_FREQ|PAN|VOL
+        zweinx::runtime::mem_w32(mem, desc_va + 8u, kBufBytes);
+        zweinx::runtime::mem_w32(mem, desc_va + 12u, 0u);
+        zweinx::runtime::mem_w32(mem, desc_va + 16u, wfx_va);
+
+        const uint32_t p_orig_out = arena.guest_heap_alloc(16, 16);
+        assert(call_com(ds_va, 3, {desc_va, p_orig_out, 0u}) == 0u);
+        const uint32_t orig_va = zweinx::runtime::mem_r32(mem, p_orig_out);
+        assert(orig_va != 0u);
+
+        // Lock orig and write constant +0.5f float32 PCM samples
+        const uint32_t p_lock_vars = arena.guest_heap_alloc(32, 16);
+        assert(call_com(orig_va, 11, {0u, kBufBytes, p_lock_vars + 0u, p_lock_vars + 4u,
+                                      p_lock_vars + 8u, p_lock_vars + 12u, 0u}) == 0u);
+        const uint32_t pcm_va = zweinx::runtime::mem_r32(mem, p_lock_vars + 0u);
+        const uint32_t pcm_len = zweinx::runtime::mem_r32(mem, p_lock_vars + 4u);
+        assert(pcm_va != 0u && pcm_len == kBufBytes);
+        for (uint32_t i = 0; i < kNumFrames; ++i) {
+            zweinx::runtime::mem_wf32(mem, pcm_va + i * 4u, 0.5f);
+        }
+        assert(call_com(orig_va, 19, {pcm_va, pcm_len, 0u, 0u}) == 0u);
+
+        // Duplicate orig -> dup, then Release orig (LRU eviction while dup still plays!)
+        const uint32_t p_dup_out = arena.guest_heap_alloc(16, 16);
+        assert(call_com(ds_va, 5, {orig_va, p_dup_out}) == 0u);
+        const uint32_t dup_va = zweinx::runtime::mem_r32(mem, p_dup_out);
+        assert(dup_va != 0u);
+        assert(call_com(orig_va, 2, {}) == 0u); // orig released
+
+        // Allocate same-size heap block and poison it; must NOT alias dup's shared PCM buffer
+        const uint32_t poison_va = arena.guest_heap_alloc(kBufBytes, 16);
+        assert(poison_va != pcm_va);
+        std::memset(arena.ptr(poison_va), 0x7f, kBufBytes);
+
+        // Check GetFrequency / SetFrequency(0) restore & Play dup
+        assert(call_com(dup_va, 17, {24000u}) == 0u);
+        assert(call_com(dup_va, 8, {p_lock_vars + 0u}) == 0u);
+        assert(zweinx::runtime::mem_r32(mem, p_lock_vars + 0u) == 24000u);
+        assert(call_com(dup_va, 17, {0u}) == 0u); // DSBFREQUENCY_ORIGINAL
+        assert(call_com(dup_va, 8, {p_lock_vars + 0u}) == 0u);
+        assert(zweinx::runtime::mem_r32(mem, p_lock_vars + 0u) == 48000u);
+
+        assert(call_com(dup_va, 12, {0u, 0u, 0u}) == 0u);
+        std::vector<int16_t> mixed(64u * 2u, 0);
+        win32.audio_mixer().mix_interleaved_s16(mixed.data(), 64u, 48000u);
+        for (uint32_t i = 0; i < 64u; ++i) {
+            // +0.5f -> ~16383 on both L and R; float32 misread as s16 would be 0 and +16128 alternating!
+            assert(std::abs(mixed[i * 2u + 0u] - 16383) <= 2);
+            assert(std::abs(mixed[i * 2u + 1u] - 16383) <= 2);
+        }
+        assert(call_com(dup_va, 2, {}) == 0u);
+        std::cout << "[PASS] DirectSound float32 + DuplicateSoundBuffer refcount + SetFrequency(0)\n";
+    }
+
+    // Verify xmm_packssdw + xmm_packuswb button packing (sub_00480650 joyGetPosEx path)
+    {
+        zweinx::runtime::XmmReg a{}, b{}, c{}, d{};
+        a.i32[0] = 1; a.i32[1] = 0; a.i32[2] = 1; a.i32[3] = 0; // btn1..4
+        b.i32[0] = 1; b.i32[1] = 0; b.i32[2] = 1; b.i32[3] = 0; // btn5..8
+        c.i32[0] = -40000; c.i32[1] = 40000; c.i32[2] = 1; c.i32[3] = 0;
+        const auto p1 = zweinx::runtime::xmm_packssdw(a, b);
+        const auto p2 = zweinx::runtime::xmm_packssdw(c, d);
+        assert(p1.i16[0] == 1 && p1.i16[1] == 0 && p1.i16[2] == 1 && p1.i16[3] == 0);
+        assert(p1.i16[4] == 1 && p1.i16[5] == 0 && p1.i16[6] == 1 && p1.i16[7] == 0);
+        assert(p2.i16[0] == -32768 && p2.i16[1] == 32767 && p2.i16[2] == 1);
+        const auto packed = zweinx::runtime::xmm_packuswb(p1, p2);
+        assert(packed.u8[0] == 1 && packed.u8[1] == 0 && packed.u8[2] == 1 && packed.u8[3] == 0);
+        assert(packed.u8[4] == 1 && packed.u8[5] == 0 && packed.u8[6] == 1 && packed.u8[7] == 0);
+        assert(packed.u8[8] == 0 && packed.u8[9] == 255 && packed.u8[10] == 1);
+        std::cout << "[PASS] xmm_packssdw + xmm_packuswb joystick button unpack\n";
+    }
+
+    // Verify branchless OOB memory safety + fast_inline_sub_* math & sphere-skip helpers
+    {
+        uint8_t* mem = arena.ptr(zweinx::runtime::GuestArena::kArenaBase);
+        zweinx::runtime::mem_w32(mem, 0x00000000u, 0xdeadbeefu);
+        zweinx::runtime::mem_w64(mem, 0xffffffffu, 0x1122334455667788ull);
+        assert(zweinx::runtime::mem_r32(mem, 0x00000000u) == 0u);
+        assert(zweinx::runtime::mem_r64(mem, 0xffffffffu) == 0ull);
+        assert(zweinx::runtime::mem_rf32(mem, 0x00000004u) == 0.0f);
+
+        const uint32_t scratch = arena.guest_heap_alloc(512, 16);
+        zweinx::runtime::GuestCtx ctx{};
+        ctx.esp = zweinx::runtime::GuestArena::kStackTop - 0x200u;
+
+        // Mat4 * Mat4 (0x00476c00) & Mat4 transpose (0x00475900)
+        const uint32_t ma = scratch + 0u;
+        const uint32_t mb = scratch + 64u;
+        const uint32_t mo = scratch + 128u;
+        const uint32_t mt = scratch + 192u;
+        for (int i = 0; i < 16; ++i) {
+            zweinx::runtime::mem_wf32(mem, ma + i * 4u, static_cast<float>(i + 1));
+            zweinx::runtime::mem_wf32(mem, mb + i * 4u, (i % 5 == 0) ? 2.0f : 0.0f);
+        }
+        ctx.ecx = ma;
+        zweinx::runtime::push32(&ctx, mem, mb);
+        zweinx::runtime::push32(&ctx, mem, mo);
+        zweinx::runtime::fast_inline_sub_00476c00(&ctx, mem);
+        for (int i = 0; i < 16; ++i) {
+            assert(std::fabs(zweinx::runtime::mem_rf32(mem, mo + i * 4u) - static_cast<float>((i + 1) * 2)) < 1e-5f);
+        }
+        zweinx::runtime::push32(&ctx, mem, ma);
+        zweinx::runtime::push32(&ctx, mem, mt);
+        zweinx::runtime::fast_inline_sub_00475900(&ctx, mem);
+        ctx.esp += 8u;
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                assert(zweinx::runtime::mem_rf32(mem, mt + (r * 4 + c) * 4u) == static_cast<float>(c * 4 + r + 1));
+            }
+        }
+
+        // Triangle cross product (0x0046ff80): (b - a) x (c - a)
+        const uint32_t va = scratch + 256u;
+        const uint32_t vb = scratch + 272u;
+        const uint32_t vc = scratch + 288u;
+        const uint32_t vo = scratch + 304u;
+        zweinx::runtime::mem_wf32(mem, va + 0u, 1.0f); zweinx::runtime::mem_wf32(mem, va + 4u, 2.0f); zweinx::runtime::mem_wf32(mem, va + 8u, 3.0f);
+        zweinx::runtime::mem_wf32(mem, vb + 0u, 2.0f); zweinx::runtime::mem_wf32(mem, vb + 4u, 2.0f); zweinx::runtime::mem_wf32(mem, vb + 8u, 3.0f);
+        zweinx::runtime::mem_wf32(mem, vc + 0u, 1.0f); zweinx::runtime::mem_wf32(mem, vc + 4u, 3.0f); zweinx::runtime::mem_wf32(mem, vc + 8u, 3.0f);
+        zweinx::runtime::push32(&ctx, mem, vc);
+        zweinx::runtime::push32(&ctx, mem, va);
+        zweinx::runtime::push32(&ctx, mem, vb);
+        zweinx::runtime::push32(&ctx, mem, vo);
+        zweinx::runtime::fast_inline_sub_0046ff80(&ctx, mem);
+        ctx.esp += 16u;
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, vo + 0u)) < 1e-5f);
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, vo + 4u)) < 1e-5f);
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, vo + 8u) - 1.0f) < 1e-5f);
+
+        // Vec3 normalize cdecl wrapper (0x00474fb0)
+        const uint32_t vn_in = scratch + 320u;
+        const uint32_t vn_out = scratch + 336u;
+        zweinx::runtime::mem_wf32(mem, vn_in + 0u, 3.0f);
+        zweinx::runtime::mem_wf32(mem, vn_in + 4u, 4.0f);
+        zweinx::runtime::mem_wf32(mem, vn_in + 8u, 0.0f);
+        zweinx::runtime::push32(&ctx, mem, vn_in);
+        zweinx::runtime::push32(&ctx, mem, vn_out);
+        zweinx::runtime::fast_inline_sub_00474fb0(&ctx, mem);
+        ctx.esp += 8u;
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, vn_out + 0u) - 0.6f) < 1e-5f);
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, vn_out + 4u) - 0.8f) < 1e-5f);
+
+        // Mat4 partial zero ctor (0x004704e0) preserves 0x14/0x24/0x34
+        const uint32_t mz = scratch + 384u;
+        std::memset(arena.ptr(mz), 0x55, 64u);
+        ctx.ecx = mz;
+        zweinx::runtime::fast_inline_sub_004704e0(&ctx, mem);
+        assert(zweinx::runtime::mem_r32(mem, mz + 0x00u) == 0u && zweinx::runtime::mem_r32(mem, mz + 0x0cu) == 0u);
+        assert(zweinx::runtime::mem_r32(mem, mz + 0x14u) == 0x55555555u);
+        assert(zweinx::runtime::mem_r32(mem, mz + 0x24u) == 0x55555555u);
+        assert(zweinx::runtime::mem_r32(mem, mz + 0x34u) == 0x55555555u);
+        assert(zweinx::runtime::mem_r32(mem, mz + 0x3cu) == 0u);
+
+        // sinf / cosf fast paths (0x0042da40 / 0x0042da60 / 0x0055ce80 / 0x0055d040)
+        const uint32_t ang_bits = 0x3f860a92u; // ~1.0471976 rad (~pi/3)
+        zweinx::runtime::push32(&ctx, mem, ang_bits);
+        zweinx::runtime::fast_inline_sub_0042da40(&ctx, mem);
+        assert(std::fabs(ctx.fpu_pop() - std::sin(1.0471976)) < 1e-5);
+        zweinx::runtime::fast_inline_sub_0042da60(&ctx, mem);
+        assert(std::fabs(ctx.fpu_pop() - std::cos(1.0471976)) < 1e-5);
+        ctx.esp += 4u;
+
+        // PlaneFromPoints (0x00471600) + PlaneDotCoordAbsNorm (0x004716e0)
+        const uint32_t pl_out = scratch + 448u;
+        zweinx::runtime::push32(&ctx, mem, vc);
+        zweinx::runtime::push32(&ctx, mem, va);
+        zweinx::runtime::push32(&ctx, mem, vb);
+        zweinx::runtime::push32(&ctx, mem, pl_out);
+        zweinx::runtime::fast_inline_sub_00471600(&ctx, mem);
+        ctx.esp += 16u;
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, pl_out + 8u) - 1.0f) < 1e-5f);
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, pl_out + 12u) + 3.0f) < 1e-5f);
+        ctx.ecx = pl_out;
+        const uint32_t pt_test = scratch + 464u;
+        zweinx::runtime::mem_wf32(mem, pt_test + 0u, 1.0f);
+        zweinx::runtime::mem_wf32(mem, pt_test + 4u, 2.0f);
+        zweinx::runtime::mem_wf32(mem, pt_test + 8u, 7.0f);
+        zweinx::runtime::push32(&ctx, mem, pt_test);
+        zweinx::runtime::fast_inline_sub_004716e0(&ctx, mem);
+        assert(std::fabs(ctx.fpu_pop() - 4.0) < 1e-5);
+
+        // Vec3TransformCoord (0x00477a80 / 0x00477a8c) with 2x scale matrix mb
+        const uint32_t tv_out = scratch + 480u;
+        zweinx::runtime::push32(&ctx, mem, mb);
+        zweinx::runtime::push32(&ctx, mem, va);
+        zweinx::runtime::push32(&ctx, mem, tv_out);
+        zweinx::runtime::fast_inline_sub_00477a80(&ctx, mem);
+        ctx.esp += 12u;
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, tv_out + 0u) - 1.0f) < 1e-5f);
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, tv_out + 4u) - 2.0f) < 1e-5f);
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, tv_out + 8u) - 3.0f) < 1e-5f);
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, tv_out + 12u) - 2.0f) < 1e-5f);
+
+        // Vec4::set (0x00477a20) + Vec4ArrayZero (0x0042d990) + Vec3::normalize (0x00470c70)
+        ctx.ecx = tv_out;
+        zweinx::runtime::push32(&ctx, mem, 0x40800000u);
+        zweinx::runtime::push32(&ctx, mem, 0x40400000u);
+        zweinx::runtime::push32(&ctx, mem, 0x40000000u);
+        zweinx::runtime::push32(&ctx, mem, 0x3f800000u);
+        zweinx::runtime::fast_inline_sub_00477a20(&ctx, mem);
+        assert(zweinx::runtime::mem_rf32(mem, tv_out + 0u) == 1.0f);
+        assert(zweinx::runtime::mem_rf32(mem, tv_out + 12u) == 4.0f);
+        ctx.ecx = tv_out;
+        zweinx::runtime::push32(&ctx, mem, 1u);
+        zweinx::runtime::fast_inline_sub_0042d990(&ctx, mem);
+        assert(zweinx::runtime::mem_r32(mem, tv_out + 0u) == 0u && zweinx::runtime::mem_r32(mem, tv_out + 12u) == 0u);
+        ctx.ecx = vn_in;
+        zweinx::runtime::mem_wf32(mem, vn_in + 0u, 0.0f);
+        zweinx::runtime::mem_wf32(mem, vn_in + 4u, 3.0f);
+        zweinx::runtime::mem_wf32(mem, vn_in + 8u, 4.0f);
+        zweinx::runtime::push32(&ctx, mem, vn_out);
+        zweinx::runtime::fast_inline_sub_00470c70(&ctx, mem);
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, vn_out + 4u) - 0.6f) < 1e-5f);
+        assert(std::fabs(zweinx::runtime::mem_rf32(mem, vn_out + 8u) - 0.8f) < 1e-5f);
+
+        std::cout << "[PASS] Branchless OOB memory + fastmath NEON/inline helpers\n";
+    }
 
     return 0;
 }

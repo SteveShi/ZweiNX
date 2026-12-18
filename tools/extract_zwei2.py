@@ -61,7 +61,7 @@ def extract_ascii_shaders(data: bytes, pe_info: dict):
     return shaders
 
 
-def parse_swizzle_and_mod(token: str):
+def parse_swizzle_and_mod(token: str, const_arr: str = "u_c", def_map=None):
     token = token.strip()
     neg = False
     one_minus = False
@@ -77,13 +77,13 @@ def parse_swizzle_and_mod(token: str):
     if m:
         base = int(m.group(1))
         swiz = m.group(2) or ""
-        expr = f"u_c[a0_x + {base}]"
+        expr = f"{const_arr}[a0_x + {base}]"
     else:
         m = re.match(r"^c\[\s*(\d+)\s*\](?:\.([xyzwrgba]+))?$", token)
         if m:
             idx = int(m.group(1))
             swiz = m.group(2) or ""
-            expr = f"u_c[{idx}]"
+            expr = f"def_c{idx}" if (def_map and idx in def_map) else f"{const_arr}[{idx}]"
         else:
             m = re.match(r"^([a-zA-Z_][a-zA-Z0-9_]*)(?:\.([xyzwrgba]+))?$", token)
             if not m:
@@ -91,7 +91,8 @@ def parse_swizzle_and_mod(token: str):
             reg = m.group(1)
             swiz = m.group(2) or ""
             if reg.startswith("c") and reg[1:].isdigit():
-                expr = f"u_c[{int(reg[1:])}]"
+                idx = int(reg[1:])
+                expr = f"def_c{idx}" if (def_map and idx in def_map) else f"{const_arr}[{idx}]"
             else:
                 expr = reg
 
@@ -131,8 +132,6 @@ def translate_vs_to_glsl(asm_text: str) -> str:
     used_r = set()
     used_ot = set()
     uses_a0 = False
-    uses_od0 = False
-    uses_od1 = False
     uses_ofog = False
 
     for ln in lines:
@@ -144,17 +143,13 @@ def translate_vs_to_glsl(asm_text: str) -> str:
             used_ot.add(int(m.group(1)))
         if "a0" in ln:
             uses_a0 = True
-        if "oD0" in ln:
-            uses_od0 = True
-        if "oD1" in ln:
-            uses_od1 = True
         if "oFog" in ln:
             uses_ofog = True
 
     out = [
         "#version 450",
         "layout(std140, binding = 0) uniform VsConstants {",
-        "    vec4 u_c[192];",
+        "    vec4 u_c[97];",
         "};",
     ]
     for vi in sorted(used_v):
@@ -307,7 +302,8 @@ def translate_vs_to_glsl(asm_text: str) -> str:
         else:
             raise ValueError(f"Unsupported VS op: {op} ({ln})")
 
-    out.append("    gl_Position = oPos;")
+    out.append("    float yFlip = (u_c[96].x < 0.0) ? -1.0 : 1.0;")
+    out.append("    gl_Position = vec4(oPos.x, oPos.y * yFlip, oPos.z * 2.0 - oPos.w, oPos.w);")
     out.append("    v_oD0 = oD0;")
     out.append("    v_oD1 = oD1;")
     for ti in sorted(used_ot):
@@ -346,7 +342,7 @@ def translate_ps_to_glsl(asm_text: str) -> str:
     out = [
         "#version 450",
         "layout(std140, binding = 1) uniform PsConstants {",
-        "    vec4 u_ps_c[16];",
+        "    vec4 u_ps_c[20];",
         "};",
     ]
     for ti in sorted(tex_stages):
@@ -357,14 +353,15 @@ def translate_ps_to_glsl(asm_text: str) -> str:
         out.append(f"layout(location = {2 + ti}) in vec4 v_uv{ti};")
     out.append("layout(location = 0) out vec4 fragColor;")
     out.append("void main() {")
-    out.append("    vec4 u_c[16];")
-    out.append("    for (int i = 0; i < 16; ++i) u_c[i] = u_ps_c[i];")
     for ci, vals in sorted(defs.items()):
-        out.append(f"    u_c[{ci}] = vec4({vals[0]}f, {vals[1]}f, {vals[2]}f, {vals[3]}f);")
+        out.append(f"    const vec4 def_c{ci} = vec4({vals[0]}f, {vals[1]}f, {vals[2]}f, {vals[3]}f);")
     for ti in sorted(tex_stages):
         out.append(f"    vec4 t{ti} = texture(u_tex{ti}, v_uv{ti}.xy);")
     for ri in sorted(used_r):
         out.append(f"    vec4 r{ri} = vec4(0.0);")
+
+    def ps_op(tok: str):
+        return parse_swizzle_and_mod(tok, "u_ps_c", defs)
 
     for op_full, args, ln in body_lines:
         sat = "_sat" in op_full
@@ -384,47 +381,47 @@ def translate_ps_to_glsl(asm_text: str) -> str:
         dlhs = f"{dreg}.{dmask}" if dmask else dreg
 
         if op == "mov":
-            s0, sw0 = parse_swizzle_and_mod(args[1])
+            s0, sw0 = ps_op(args[1])
             rhs = fit_vec(s0, sw0, dlen)
         elif op == "add":
-            s0, sw0 = parse_swizzle_and_mod(args[1])
-            s1, sw1 = parse_swizzle_and_mod(args[2])
+            s0, sw0 = ps_op(args[1])
+            s1, sw1 = ps_op(args[2])
             rhs = f"({fit_vec(s0, sw0, dlen)}) + ({fit_vec(s1, sw1, dlen)})"
         elif op == "sub":
-            s0, sw0 = parse_swizzle_and_mod(args[1])
-            s1, sw1 = parse_swizzle_and_mod(args[2])
+            s0, sw0 = ps_op(args[1])
+            s1, sw1 = ps_op(args[2])
             rhs = f"({fit_vec(s0, sw0, dlen)}) - ({fit_vec(s1, sw1, dlen)})"
         elif op == "mul":
-            s0, sw0 = parse_swizzle_and_mod(args[1])
-            s1, sw1 = parse_swizzle_and_mod(args[2])
+            s0, sw0 = ps_op(args[1])
+            s1, sw1 = ps_op(args[2])
             rhs = f"({fit_vec(s0, sw0, dlen)}) * ({fit_vec(s1, sw1, dlen)})"
         elif op == "mad":
-            s0, sw0 = parse_swizzle_and_mod(args[1])
-            s1, sw1 = parse_swizzle_and_mod(args[2])
-            s2, sw2 = parse_swizzle_and_mod(args[3])
+            s0, sw0 = ps_op(args[1])
+            s1, sw1 = ps_op(args[2])
+            s2, sw2 = ps_op(args[3])
             rhs = f"({fit_vec(s0, sw0, dlen)}) * ({fit_vec(s1, sw1, dlen)}) + ({fit_vec(s2, sw2, dlen)})"
         elif op == "lrp":
-            s0, sw0 = parse_swizzle_and_mod(args[1])
-            s1, sw1 = parse_swizzle_and_mod(args[2])
-            s2, sw2 = parse_swizzle_and_mod(args[3])
+            s0, sw0 = ps_op(args[1])
+            s1, sw1 = ps_op(args[2])
+            s2, sw2 = ps_op(args[3])
             rhs = f"mix({fit_vec(s2, sw2, dlen)}, {fit_vec(s1, sw1, dlen)}, {fit_vec(s0, sw0, dlen)})"
         elif op == "texld":
-            s1, sw1 = parse_swizzle_and_mod(args[1])
+            s1, sw1 = ps_op(args[1])
             ti = int(args[2][1:])
             rhs = f"texture(u_tex{ti}, ({fit_vec(s1, sw1, 2)}))"
         elif op == "cmp":
-            s0, sw0 = parse_swizzle_and_mod(args[1])
-            s1, sw1 = parse_swizzle_and_mod(args[2])
-            s2, sw2 = parse_swizzle_and_mod(args[3])
+            s0, sw0 = ps_op(args[1])
+            s1, sw1 = ps_op(args[2])
+            s2, sw2 = ps_op(args[3])
             rhs = f"mix({fit_vec(s2, sw2, dlen)}, {fit_vec(s1, sw1, dlen)}, step(0.0, {fit_vec(s0, sw0, dlen)}))"
         elif op == "cnd":
-            s0, sw0 = parse_swizzle_and_mod(args[1])
-            s1, sw1 = parse_swizzle_and_mod(args[2])
-            s2, sw2 = parse_swizzle_and_mod(args[3])
+            s0, sw0 = ps_op(args[1])
+            s1, sw1 = ps_op(args[2])
+            s2, sw2 = ps_op(args[3])
             rhs = f"mix({fit_vec(s2, sw2, dlen)}, {fit_vec(s1, sw1, dlen)}, step(0.5, {fit_vec(s0, sw0, dlen)}))"
         elif op == "dp3":
-            s0, sw0 = parse_swizzle_and_mod(args[1])
-            s1, sw1 = parse_swizzle_and_mod(args[2])
+            s0, sw0 = ps_op(args[1])
+            s1, sw1 = ps_op(args[2])
             rhs = fit_vec(f"dot({fit_vec(s0, sw0, 3)}, {fit_vec(s1, sw1, 3)})", "x", dlen)
         else:
             raise ValueError(f"Unsupported PS op: {op_full} ({ln})")
@@ -435,17 +432,34 @@ def translate_ps_to_glsl(asm_text: str) -> str:
             rhs = f"clamp({rhs}, 0.0, 1.0)"
         out.append(f"    {dlhs} = {rhs};")
 
-    out.append("    fragColor = r0;")
-    out.append("}")
+    out.extend([
+        "    int afunc = int(u_ps_c[19].x + 0.5);",
+        "    if (afunc > 0 && afunc < 8) {",
+        "        float aref = u_ps_c[19].y;",
+        "        bool pass = true;",
+        "        if (afunc == 1) pass = false;",
+        "        else if (afunc == 2) pass = (r0.a < aref - 0.001);",
+        "        else if (afunc == 3) pass = (abs(r0.a - aref) <= 0.002);",
+        "        else if (afunc == 4) pass = (r0.a <= aref + 0.001);",
+        "        else if (afunc == 5) pass = (r0.a > aref + 0.001);",
+        "        else if (afunc == 6) pass = (abs(r0.a - aref) > 0.002);",
+        "        else if (afunc == 7) pass = (r0.a >= aref - 0.001);",
+        "        if (!pass) discard;",
+        "    }",
+        "    fragColor = r0;",
+        "}",
+    ])
     return "\n".join(out) + "\n"
 
 
 def main():
     if len(sys.argv) < 3:
-        print(f"Usage: {sys.argv[0]} <ZWEI2PDX9.exe> <out_dir>")
+        print(f"Usage: {sys.argv[0]} <ZWEI2PDX9.exe|game_dir> <out_dir>")
         sys.exit(1)
 
     exe_path = Path(sys.argv[1])
+    if exe_path.is_dir():
+        exe_path = exe_path / "ZWEI2PDX9.exe"
     out_dir = Path(sys.argv[2])
     asm_dir = out_dir / "shaders" / "dx9_asm"
     glsl_dir = out_dir / "shaders" / "glsl"
@@ -459,6 +473,7 @@ def main():
 
     shaders = extract_ascii_shaders(data, pe_info)
     manifest = []
+    header_entries = []
     vs_count = ps_count = ok_count = 0
     for sh in shaders:
         stem = f"{sh['stage']}_{sh['id']:02d}_{sh['sha256_12']}"
@@ -472,9 +487,38 @@ def main():
             glsl = translate_ps_to_glsl(sh["asm"])
             (glsl_dir / f"{stem}.frag").write_text(glsl, encoding="utf-8")
         ok_count += 1
-        manifest.append({"id": sh["id"], "va": sh["va"], "stage": sh["stage"], "stem": stem, "sha256_12": sh["sha256_12"]})
+        # Normalized FNV1a-32 over non-whitespace bytes matches D3DXAssembleShader inputs regardless of CRLF.
+        h = 2166136261
+        for b in sh["asm"].encode("ascii", errors="ignore"):
+            if b > 0x20:
+                h ^= b
+                h = (h * 16777619) & 0xFFFFFFFF
+        manifest.append({"id": sh["id"], "va": sh["va"], "stage": sh["stage"], "stem": stem, "sha256_12": sh["sha256_12"], "norm_fnv1a": f"0x{h:08x}"})
+        header_entries.append((sh["id"], h, sh["stage"] == "vert", stem, glsl))
 
     (out_dir / "shaders" / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    hpp_lines = [
+        "#pragma once",
+        "#include <cstddef>",
+        "#include <cstdint>",
+        "",
+        "namespace zweinx::shaders {",
+        "struct EmbeddedShader {",
+        "    uint32_t id;",
+        "    uint32_t norm_fnv1a;",
+        "    bool is_vert;",
+        "    const char* stem;",
+        "    const char* glsl;",
+        "};",
+        "inline constexpr EmbeddedShader kEmbeddedShaders[] = {",
+    ]
+    for sid, h, is_v, stem, glsl in header_entries:
+        escaped = glsl.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        hpp_lines.append(f'    {{{sid}u, 0x{h:08x}u, {"true" if is_v else "false"}, "{stem}", "{escaped}"}},')
+    hpp_lines.append("};")
+    hpp_lines.append("inline constexpr size_t kEmbeddedShaderCount = sizeof(kEmbeddedShaders) / sizeof(kEmbeddedShaders[0]);")
+    hpp_lines.append("} // namespace zweinx::shaders")
+    (out_dir / "shaders" / "shader_table.hpp").write_text("\n".join(hpp_lines) + "\n", encoding="utf-8")
     print(f"Extracted PE metadata + {ok_count} shaders (vs={vs_count}, ps={ps_count}) into {out_dir}")
 
 

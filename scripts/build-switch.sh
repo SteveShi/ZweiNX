@@ -4,8 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="docker.io/devkitpro/devkita64:latest"
 
+PROFILE_FLAG="${ZWEINX_PROFILE_RECOMP:-OFF}"
+
 container run --rm \
   -m 6G -c 4 \
+  -e "ZWEINX_PROFILE_RECOMP=${PROFILE_FLAG}" \
   -v "${ROOT_DIR}:/work" \
   -w /work \
   "${IMAGE}" \
@@ -15,7 +18,8 @@ container run --rm \
 
     cmake -S /work -B /work/build-nx \
       -DCMAKE_TOOLCHAIN_FILE="${DEVKITPRO}/cmake/Switch.cmake" \
-      -DNINTENDO_SWITCH=ON
+      -DNINTENDO_SWITCH=ON \
+      -DZWEINX_PROFILE_RECOMP="${ZWEINX_PROFILE_RECOMP}"
     cmake --build /work/build-nx -j 4
 
     mkdir -p /work/build-nx/exefs /work/build-nx/shaders /work/build-nx/nro_romfs/shaders
@@ -23,6 +27,16 @@ container run --rm \
 
     uam -s vert /work/shaders/default_ui.vert -o /work/build-nx/shaders/default_ui_vsh.dksh
     uam -s frag /work/shaders/default_ui.frag -o /work/build-nx/shaders/default_ui_fsh.dksh
+    uam -s frag /work/shaders/default_ui_opaque.frag -o /work/build-nx/shaders/default_ui_opaque_fsh.dksh
+    uam -s frag /work/shaders/default_ui_fast_opaque.frag -o /work/build-nx/shaders/default_ui_fast_opaque_fsh.dksh
+    uam -s frag /work/shaders/mesh_ff.frag -o /work/build-nx/shaders/mesh_ff_fsh.dksh
+    uam -s frag /work/shaders/mesh_ff_opaque.frag -o /work/build-nx/shaders/mesh_ff_opaque_fsh.dksh
+    uam -s frag /work/shaders/mesh_ff_fast_opaque.frag -o /work/build-nx/shaders/mesh_ff_fast_opaque_fsh.dksh
+    uam -s frag /work/shaders/mesh_ff_fast_fog_opaque.frag -o /work/build-nx/shaders/mesh_ff_fast_fog_opaque_fsh.dksh
+    uam -s frag /work/shaders/mesh_ff_fast_spec_opaque.frag -o /work/build-nx/shaders/mesh_ff_fast_spec_opaque_fsh.dksh
+    uam -s frag /work/shaders/mesh_ff_fast_specfog_opaque.frag -o /work/build-nx/shaders/mesh_ff_fast_specfog_opaque_fsh.dksh
+    uam -s frag /work/shaders/mesh_ff_fast_cutout.frag -o /work/build-nx/shaders/mesh_ff_fast_cutout_fsh.dksh
+    uam -s vert /work/shaders/quad_4uv.vert -o /work/build-nx/shaders/quad_4uv_vsh.dksh
 
     if [ -d /work/extracted/shaders/glsl ]; then
       ok=0

@@ -26,11 +26,9 @@ public:
     bool is_com_stub(uint32_t va) const { return va >= kComStubBase && va < kComStubEnd; }
     bool dispatch_com_stub(runtime::GuestCtx& ctx, uint32_t stub_va);
 
-    void register_shader_hash(const std::string& sha256_12, uint32_t shader_id);
-
     uint32_t present_count() const { return present_count_; }
     uint32_t draw_call_count() const { return draw_call_count_; }
-    uint32_t created_textures() const { return static_cast<uint32_t>(textures_.size()); }
+    uint32_t created_textures() const { return created_textures_; }
     const std::set<uint32_t>& unhandled_device_slots() const { return unhandled_device_slots_; }
 
 private:
@@ -48,7 +46,10 @@ private:
     };
 
     struct ComObject {
-        ComKind kind;
+        ComKind kind{};
+        bool alive = false;
+        uint32_t obj_id = 0;
+        uint32_t ref_count = 1;
         uint32_t guest_va = 0;
         uint32_t rhi_handle = 0;
         uint32_t width = 0;
@@ -63,16 +64,31 @@ private:
         uint32_t lock_y = 0;
         uint32_t lock_w = 0;
         uint32_t lock_h = 0;
+        uint32_t lock_buf_off = 0;
+        uint32_t lock_buf_size = 0;
         rhi::TextureFormat fmt = rhi::TextureFormat::RGBA8;
+        bool has_readback_data = false;
+        bool is_depth_surface = false;
+        bool is_sysmem = false;
         std::vector<uint8_t> rgba_cache;
+        std::vector<uint8_t> dxt_cache;
     };
 
+    ComObject* lookup_obj(uint32_t va);
+    ComObject& resolve_surface_target(ComObject& obj);
+    void downgrade_bcn_to_rgba8(ComObject& target);
     uint32_t alloc_com_object(ComKind kind, uint32_t vtable_slots);
+    uint32_t release_com_object(uint32_t va);
     uint32_t vtable_for(ComKind kind, uint32_t slots);
     uint32_t acquire_tex_staging(uint32_t byte_size);
     void lock_rect_common(ComObject& obj, uint32_t locked_rect_va, uint32_t rect_va);
     void fill_device_caps(uint32_t pcaps);
     void upload_texture_converted(ComObject& obj);
+    void sync_ff_ps_constants();
+    void apply_render_target(bool reset_viewport);
+    void ensure_transient_buffers(size_t vb_bytes, size_t ib_bytes);
+    rhi::BufferHandle ensure_seq_ib16(uint32_t count);
+    void transform_ff_pos(float& x, float& y, float& z, bool is_rhw, bool flip_rtt_y) const;
 
     void handle_d3d9(runtime::GuestCtx& ctx, ComObject& obj, uint32_t slot);
     void handle_device(runtime::GuestCtx& ctx, ComObject& obj, uint32_t slot);
@@ -85,9 +101,9 @@ private:
     rhi::Backend* rhi_ = nullptr;
 
     std::unordered_map<uint8_t, uint32_t> vtables_;
-    std::unordered_map<uint32_t, ComObject> objects_;
-    std::unordered_map<uint32_t, std::pair<ComKind, uint32_t>> stub_map_;
-    std::unordered_map<std::string, uint32_t> shader_hashes_;
+    std::vector<ComObject> objects_;
+    std::vector<uint32_t> free_obj_ids_;
+    std::vector<std::pair<ComKind, uint32_t>> stub_table_;
 
     uint32_t next_stub_va_ = kComStubBase;
     uint32_t shared_tex_staging_va_[2] = {0, 0};
@@ -95,6 +111,8 @@ private:
     uint32_t staging_slot_ = 0;
     uint32_t backbuffer_va_ = 0;
     uint32_t depthbuffer_va_ = 0;
+    uint32_t active_rt_surf_va_ = 0;
+    uint32_t active_ds_surf_va_ = 0;
     uint32_t screen_w_ = 1280;
     uint32_t screen_h_ = 720;
     uint32_t active_rt_w_ = 1280;
@@ -103,21 +121,59 @@ private:
 
     uint32_t present_count_ = 0;
     uint32_t draw_call_count_ = 0;
-    uint32_t bound_tex0_va_ = 0;
+    uint32_t created_textures_ = 0;
+    std::array<uint32_t, 8> bound_tex_va_{};
+    std::array<std::array<uint32_t, 32>, 8> tss_{};
+    std::array<std::array<uint32_t, 16>, 8> sampler_states_{};
+    std::array<uint32_t, 256> render_states_{};
     uint32_t bound_vb_ = 0;
     uint32_t bound_vb_stride_ = 0;
     uint32_t bound_ib_ = 0;
+    bool bound_ib_32bit_ = false;
     uint32_t bound_vs_ = 0;
     uint32_t bound_ps_ = 0;
+    uint32_t bound_vs_id_ = 0;
+    uint32_t bound_ps_id_ = 0;
     uint32_t bound_fvf_ = 0;
+    bool alpha_test_enabled_ = false;
+    uint32_t alpha_ref_ = 0;
+    uint32_t alpha_func_ = 8; // D3DCMP_ALWAYS
+    bool ff_ps_dirty_ = true;
     rhi::BufferHandle transient_vb_ = 0;
     rhi::BufferHandle transient_ib_ = 0;
+    rhi::BufferHandle seq_ib_16_ = 0;
+    size_t transient_vb_cap_ = 0;
+    size_t transient_ib_cap_ = 0;
+    uint32_t seq_ib_16_count_ = 0;
     rhi::Viewport current_vp_{};
     rhi::BlendState blend_{};
     rhi::DepthState depth_{};
-    std::unordered_map<uint32_t, uint32_t> render_states_;
-    std::unordered_map<uint32_t, std::array<float, 16>> transforms_;
-    std::vector<uint32_t> textures_;
+    uint8_t cull_mode_ = 3; // D3DCULL_CCW
+    int8_t last_vs_yflip_ = -1;
+    std::array<bool, 128> vs_has_ot1_{};
+    std::array<bool, 128> vs_has_ofog_{};
+    struct Quad4UvVert { float x, y, z, r, g, b, a, u0, v0, u1, v1, u2, v2, u3, v3, sr, sg, sb, sa; };
+    struct SimpleVert { float x, y, z, u, v, r, g, b, a, sr, sg, sb, sa; };
+    std::vector<uint32_t> up_idxs32_;
+    std::vector<Quad4UvVert> up_quad_verts_;
+    std::vector<SimpleVert> up_simple_verts_;
+    std::vector<uint8_t> tex_upload_scratch_;
+    // Fixed slots: 0=World(256), 1=View(2), 2=Projection(3), 3..10=Texture0..7(16..23)
+    std::array<std::array<float, 16>, 11> transforms_{{
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+        {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+    }};
+    mutable bool wvp_dirty_ = true;
+    mutable std::array<float, 16> cached_wvp_{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     std::set<uint32_t> unhandled_device_slots_;
 };
 

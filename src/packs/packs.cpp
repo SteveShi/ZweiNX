@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <csetjmp>
+#include <cstdio>
 #include <cstring>
 #include <jpeglib.h>
 
@@ -119,23 +120,29 @@ bool decode_jpeg_from_mem(const uint8_t* data, size_t size, std::vector<uint8_t>
 
 } // namespace
 
-uint32_t exec_unpack(const uint8_t* src, size_t src_size, std::vector<uint8_t>& out) {
-    if (!src || src_size < 10) {
+uint32_t exec_unpack_into(const uint8_t* src, size_t src_size, uint8_t* dst, size_t dst_cap) {
+    if (!src || !dst || src_size < 10) {
         return 0;
     }
     constexpr uint32_t kMaxUnpacked = 0x3ee100;
     const uint32_t expected_size = read_u32_le(src);
-    if (expected_size == 0 || expected_size > kMaxUnpacked) {
+    if (expected_size == 0 || expected_size > kMaxUnpacked || dst_cap < expected_size) {
         return 0;
     }
-
-    out.clear();
-    out.reserve(expected_size);
+    // Original Packs.dll ExecPack computes block count as (size + 0xffef) / 0x7ff0,
+    // which emits a trailing 1-byte dummy block after all expected_size bytes.
+    const size_t max_decoded = static_cast<size_t>(expected_size) + 64u;
+    size_t out_pos = 0;
 
     size_t pos = 8;
     size_t consumed = 0;
 
-    while (consumed < src_size - 8 && pos + 2 <= src_size) {
+    auto write_byte = [&](uint8_t v) {
+        if (out_pos < dst_cap) dst[out_pos] = v;
+        ++out_pos;
+    };
+
+    while (consumed < src_size && pos + 2 <= src_size) {
         const uint16_t block_size = read_u16_le(src + pos);
         if (consumed + block_size >= src_size) {
             break;
@@ -147,7 +154,7 @@ uint32_t exec_unpack(const uint8_t* src, size_t src_size, std::vector<uint8_t>& 
             return 0;
         }
 
-        const size_t block_out_start = out.size();
+        const size_t block_out_start = out_pos;
         bool block_done = false;
         while (!block_done) {
             uint32_t b0 = 0;
@@ -156,10 +163,10 @@ uint32_t exec_unpack(const uint8_t* src, size_t src_size, std::vector<uint8_t>& 
             }
             if (b0 == 0) {
                 uint8_t lit = 0;
-                if (!br.read_byte(lit) || out.size() >= expected_size) {
+                if (!br.read_byte(lit) || out_pos >= max_decoded) {
                     return 0;
                 }
-                out.push_back(lit);
+                write_byte(lit);
                 continue;
             }
 
@@ -204,10 +211,14 @@ uint32_t exec_unpack(const uint8_t* src, size_t src_size, std::vector<uint8_t>& 
                         return 0;
                     }
                     const uint32_t count = run_base + 0x0e;
-                    if (out.size() + count > expected_size) {
+                    if (out_pos + count > max_decoded) {
                         return 0;
                     }
-                    out.insert(out.end(), count, fill);
+                    if (out_pos < dst_cap) {
+                        const size_t n = std::min<size_t>(count, dst_cap - out_pos);
+                        std::memset(dst + out_pos, fill, n);
+                    }
+                    out_pos += count;
                     continue;
                 }
             }
@@ -247,12 +258,26 @@ uint32_t exec_unpack(const uint8_t* src, size_t src_size, std::vector<uint8_t>& 
                 len = static_cast<uint32_t>(extra8) + 0x0e;
             }
 
-            if (dist == 0 || dist > out.size() - block_out_start || out.size() + len > expected_size) {
+            if (dist == 0 || dist > out_pos - block_out_start || out_pos + len > max_decoded) {
                 return 0;
             }
-            for (uint32_t i = 0; i < len; ++i) {
-                const uint8_t v = out[out.size() - dist];
-                out.push_back(v);
+            if (out_pos + len <= dst_cap) {
+                if (dist >= len) {
+                    std::memcpy(dst + out_pos, dst + out_pos - dist, len);
+                } else if (dist == 1u) {
+                    std::memset(dst + out_pos, dst[out_pos - 1u], len);
+                } else {
+                    for (uint32_t i = 0; i < len; ++i) {
+                        dst[out_pos + i] = dst[out_pos + i - dist];
+                    }
+                }
+                out_pos += len;
+            } else {
+                for (uint32_t i = 0; i < len; ++i) {
+                    const size_t sidx = out_pos - dist;
+                    const uint8_t v = (sidx < dst_cap) ? dst[sidx] : 0u;
+                    write_byte(v);
+                }
             }
         }
 
@@ -267,14 +292,62 @@ uint32_t exec_unpack(const uint8_t* src, size_t src_size, std::vector<uint8_t>& 
         }
     }
 
-    return static_cast<uint32_t>(out.size());
+    return static_cast<uint32_t>(std::min<size_t>(out_pos, expected_size));
 }
+
+uint32_t exec_unpack(const uint8_t* src, size_t src_size, std::vector<uint8_t>& out) {
+    if (!src || src_size < 10) {
+        return 0;
+    }
+    constexpr uint32_t kMaxUnpacked = 0x3ee100;
+    const uint32_t expected_size = read_u32_le(src);
+    if (expected_size == 0 || expected_size > kMaxUnpacked) {
+        return 0;
+    }
+    out.resize(expected_size);
+    const uint32_t decoded = exec_unpack_into(src, src_size, out.data(), out.size());
+    out.resize(decoded);
+    return decoded;
+}
+
+namespace {
+
+inline int file_seek64(std::FILE* fp, int64_t offset, int whence) {
+#if defined(__NEWLIB__)
+    static_assert(sizeof(long) >= 8, "64-bit long required for large file seek on newlib");
+    return std::fseek(fp, static_cast<long>(offset), whence);
+#else
+    return ::fseeko(fp, static_cast<off_t>(offset), whence);
+#endif
+}
+
+inline int64_t file_tell64(std::FILE* fp) {
+#if defined(__NEWLIB__)
+    static_assert(sizeof(long) >= 8, "64-bit long required for large file tell on newlib");
+    return static_cast<int64_t>(std::ftell(fp));
+#else
+    return static_cast<int64_t>(::ftello(fp));
+#endif
+}
+
+} // namespace
 
 bool bmp_load_iti(const std::string& path, ItiImage& out, bool load_raw_tail) {
     std::FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) {
         return false;
     }
+
+    if (file_seek64(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        return false;
+    }
+    const int64_t file_size_off = file_tell64(fp);
+    if (file_size_off < 16 || file_seek64(fp, 0, SEEK_SET) != 0) {
+        std::fclose(fp);
+        return false;
+    }
+    const uint64_t file_size = static_cast<uint64_t>(file_size_off);
 
     uint8_t hdr[12]{};
     if (std::fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
@@ -291,6 +364,11 @@ bool bmp_load_iti(const std::string& path, ItiImage& out, bool load_raw_tail) {
     out.has_alpha = (magic == 0x379);
     out.width = read_u32_le(hdr + 4);
     out.height = read_u32_le(hdr + 8);
+    if (out.width == 0 || out.height == 0 || out.width > 8192u || out.height > 8192u ||
+        static_cast<uint64_t>(out.width) * out.height > 64ull * 1024ull * 1024ull) {
+        std::fclose(fp);
+        return false;
+    }
     out.rgb.clear();
     out.alpha_rgb.clear();
 
@@ -300,6 +378,10 @@ bool bmp_load_iti(const std::string& path, ItiImage& out, bool load_raw_tail) {
         return false;
     }
     const uint32_t rgb_jpeg_sz = read_u32_le(sz_buf);
+    if (rgb_jpeg_sz == 0 || 16ull + rgb_jpeg_sz > file_size) {
+        std::fclose(fp);
+        return false;
+    }
 
     if (!load_raw_tail) {
         std::vector<uint8_t> jpg(rgb_jpeg_sz);
@@ -318,6 +400,11 @@ bool bmp_load_iti(const std::string& path, ItiImage& out, bool load_raw_tail) {
                 return false;
             }
             const uint32_t alpha_jpeg_sz = read_u32_le(sz_buf);
+            const int64_t cur_pos = file_tell64(fp);
+            if (alpha_jpeg_sz == 0 || cur_pos < 0 || static_cast<uint64_t>(cur_pos) + alpha_jpeg_sz > file_size) {
+                std::fclose(fp);
+                return false;
+            }
             std::vector<uint8_t> ajpg(alpha_jpeg_sz);
             if (std::fread(ajpg.data(), 1, alpha_jpeg_sz, fp) != alpha_jpeg_sz) {
                 std::fclose(fp);
@@ -330,16 +417,31 @@ bool bmp_load_iti(const std::string& path, ItiImage& out, bool load_raw_tail) {
             }
         }
     } else {
-        std::fseek(fp, static_cast<long>(rgb_jpeg_sz), SEEK_CUR);
+        if (file_seek64(fp, static_cast<int64_t>(rgb_jpeg_sz), SEEK_CUR) != 0) {
+            std::fclose(fp);
+            return false;
+        }
         if (out.has_alpha) {
             if (std::fread(sz_buf, 1, 4, fp) != 4) {
                 std::fclose(fp);
                 return false;
             }
             const uint32_t alpha_jpeg_sz = read_u32_le(sz_buf);
-            std::fseek(fp, static_cast<long>(alpha_jpeg_sz), SEEK_CUR);
+            const int64_t cur_pos = file_tell64(fp);
+            if (cur_pos < 0 || static_cast<uint64_t>(cur_pos) + alpha_jpeg_sz > file_size ||
+                file_seek64(fp, static_cast<int64_t>(alpha_jpeg_sz), SEEK_CUR) != 0) {
+                std::fclose(fp);
+                return false;
+            }
         }
-        const size_t raw_bytes = static_cast<size_t>(out.width) * out.height * 3;
+        const uint64_t raw_bytes_u64 = static_cast<uint64_t>(out.width) * out.height * 3ull;
+        const uint64_t need_bytes = out.has_alpha ? raw_bytes_u64 * 2ull : raw_bytes_u64;
+        const int64_t cur_pos = file_tell64(fp);
+        if (cur_pos < 0 || static_cast<uint64_t>(cur_pos) + need_bytes > file_size) {
+            std::fclose(fp);
+            return false;
+        }
+        const size_t raw_bytes = static_cast<size_t>(raw_bytes_u64);
         out.rgb.resize(raw_bytes);
         if (std::fread(out.rgb.data(), 1, raw_bytes, fp) != raw_bytes) {
             std::fclose(fp);
@@ -383,21 +485,6 @@ void Mmv3Decoder::close() {
         std::fclose(fp_);
         fp_ = nullptr;
     }
-}
-
-bool Mmv3Decoder::seek_frame_table() {
-    if (!fp_) {
-        return false;
-    }
-    uint8_t buf[4]{};
-    if (std::fread(buf, 1, 4, fp_) != 4) {
-        return false;
-    }
-    const uint32_t target = read_u32_le(buf);
-    if (target == 0) {
-        return false;
-    }
-    return std::fseek(fp_, static_cast<long>(target), SEEK_SET) == 0;
 }
 
 bool Mmv3Decoder::decode_next_frame(Mmv3Frame& out) {

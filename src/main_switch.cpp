@@ -20,6 +20,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <switch.h>
+#include <thread>
 
 namespace {
 
@@ -106,33 +107,56 @@ void poll_switch_pad(PadState& pad, zweinx::hle::InputSnapshot& snap) {
     padUpdate(&pad);
     const u64 held = padGetButtons(&pad);
     const HidAnalogStickState ls = padGetStickPos(&pad, 0);
+    const HidAnalogStickState rs = padGetStickPos(&pad, 1);
     const StickOutput stick = apply_radial_deadzone(ls.x, ls.y);
+    const StickOutput rstick = apply_radial_deadzone(rs.x, rs.y, 0.25f);
 
     snap.stick_x = stick.x;
-    snap.stick_y = -stick.y; // Invert Y to match DirectInput top-negative axis.
+    snap.stick_y = -stick.y; // Invert Y to match WinMM/DirectInput top-negative axis.
+    const bool d_up = (held & HidNpadButton_Up) != 0;
+    const bool d_down = (held & HidNpadButton_Down) != 0;
+    const bool d_left = (held & HidNpadButton_Left) != 0;
+    const bool d_right = (held & HidNpadButton_Right) != 0;
+    if (d_left) snap.stick_x = -1.0f;
+    else if (d_right) snap.stick_x = 1.0f;
+    if (d_up) snap.stick_y = -1.0f;
+    else if (d_down) snap.stick_y = 1.0f;
+
+    snap.pov = 0xFFFFu;
+    if (d_up && d_right) snap.pov = 4500u;
+    else if (d_down && d_right) snap.pov = 13500u;
+    else if (d_down && d_left) snap.pov = 22500u;
+    else if (d_up && d_left) snap.pov = 31500u;
+    else if (d_up) snap.pov = 0u;
+    else if (d_right) snap.pov = 9000u;
+    else if (d_down) snap.pov = 18000u;
+    else if (d_left) snap.pov = 27000u;
+
     snap.buttons = 0;
-    if (held & HidNpadButton_A) snap.buttons |= (1u << 0);
-    if (held & HidNpadButton_B) snap.buttons |= (1u << 1);
-    if (held & HidNpadButton_X) snap.buttons |= (1u << 2);
-    if (held & HidNpadButton_Y) snap.buttons |= (1u << 3);
-    if (held & HidNpadButton_L) snap.buttons |= (1u << 4);
-    if (held & HidNpadButton_R) snap.buttons |= (1u << 5);
-    if (held & HidNpadButton_ZL) snap.buttons |= (1u << 6);
-    if (held & HidNpadButton_ZR) snap.buttons |= (1u << 7);
-    if (held & HidNpadButton_Plus) snap.buttons |= (1u << 8);
-    if (held & HidNpadButton_Minus) snap.buttons |= (1u << 9);
+    if (held & HidNpadButton_A) snap.buttons |= (1u << 0);    // PAD04=9  (X): Confirm / Ragna Melee / Interact
+    if (held & HidNpadButton_B) snap.buttons |= (1u << 1);    // PAD09=10 (Z): Cancel / Jump & Dodge
+    if (held & HidNpadButton_X) snap.buttons |= (1u << 2);    // PAD14=11 (V): Ougi / Special
+    if (held & HidNpadButton_Y) snap.buttons |= (1u << 3);    // PAD01=12 (C): Alwen Magic / Swap
+    if (held & HidNpadButton_L) snap.buttons |= (1u << 4);    // PAD15=13 (A): Hold Quick Gear/Magic / Menu Prev Tab
+    if (held & HidNpadButton_R) snap.buttons |= (1u << 5);    // PAD10=14 (S): Tap Food / Hold Quick Item / Menu Next Tab
+    if (held & HidNpadButton_Plus) snap.buttons |= (1u << 7); // PAD06=16 (ESC): Main Menu / Pause
+
+    if ((held & HidNpadButton_ZL) || (held & HidNpadButton_StickR)) {
+        snap.buttons |= (1u << 8) | (1u << 9); // Camera reset behind player
+    } else if (rstick.x < -0.35f) {
+        snap.buttons |= (1u << 8); // Camera rotate left
+    } else if (rstick.x > 0.35f) {
+        snap.buttons |= (1u << 9); // Camera rotate right
+    }
 
     std::memset(snap.key_down, 0, sizeof(snap.key_down));
-    if ((held & HidNpadButton_Up) || stick.y > 0.45f) snap.key_down[0xC8] = true;
-    if ((held & HidNpadButton_Down) || stick.y < -0.45f) snap.key_down[0xD0] = true;
-    if ((held & HidNpadButton_Left) || stick.x < -0.45f) snap.key_down[0xCB] = true;
-    if ((held & HidNpadButton_Right) || stick.x > 0.45f) snap.key_down[0xCD] = true;
-    if (held & HidNpadButton_A) { snap.key_down[0x1C] = true; snap.key_down[0x2C] = true; }
-    if (held & HidNpadButton_B) { snap.key_down[0x2D] = true; }
-    if (held & HidNpadButton_X) { snap.key_down[0x2E] = true; }
-    if (held & HidNpadButton_Y) { snap.key_down[0x2F] = true; }
-    if (held & HidNpadButton_Plus) { snap.key_down[0x01] = true; }
-    if ((held & HidNpadButton_Plus) && (held & HidNpadButton_Minus)) {
+    std::memset(snap.vk_down, 0, sizeof(snap.vk_down));
+    if (held & HidNpadButton_ZR) {
+        snap.key_down[0x1D] = true; // DIK_LCONTROL: Fast-forward dialogue/cutscene
+        snap.vk_down[0x11] = true;  // VK_CONTROL
+    }
+    if ((held & HidNpadButton_L) && (held & HidNpadButton_R) &&
+        (held & HidNpadButton_Plus) && (held & HidNpadButton_Minus)) {
         snap.quit_requested = true;
     }
 }
@@ -158,7 +182,7 @@ void show_error_console(const char* msg) {
 
 } // namespace
 
-extern "C" void __wrap_abort(void) {
+extern "C" __attribute__((used, externally_visible)) void __wrap_abort(void) {
     if (!g_in_abort_hook.exchange(true)) {
         char line[160];
         std::snprintf(line, sizeof(line), "[ZweiNX ABORT S%02u] abort() invoked", g_boot_stage.load());
@@ -190,6 +214,105 @@ int main(int, char**) {
                 static_cast<unsigned long long>(total_mem / (1024ull * 1024ull)),
                 static_cast<unsigned long long>(used_mem / (1024ull * 1024ull)),
                 nxlink_fd);
+    struct SystemClockGuard {
+        bool apm_changed = false;
+        bool cpu_clk_changed = false;
+        bool gpu_clk_changed = false;
+        bool emc_clk_changed = false;
+        u32 orig_pcfg_norm = 0;
+        u32 orig_cpu_hz = 0;
+        u32 orig_gpu_hz = 0;
+        u32 orig_emc_hz = 0;
+
+        ~SystemClockGuard() {
+            if ((cpu_clk_changed || gpu_clk_changed || emc_clk_changed) && R_SUCCEEDED(clkrstInitialize())) {
+                if (cpu_clk_changed && orig_cpu_hz > 0u) {
+                    ClkrstSession s_cpu{};
+                    if (R_SUCCEEDED(clkrstOpenSession(&s_cpu, PcvModuleId_CpuBus, 3))) {
+                        clkrstSetClockRate(&s_cpu, orig_cpu_hz);
+                        clkrstCloseSession(&s_cpu);
+                    }
+                }
+                if (gpu_clk_changed && orig_gpu_hz > 0u) {
+                    ClkrstSession s_gpu{};
+                    if (R_SUCCEEDED(clkrstOpenSession(&s_gpu, PcvModuleId_GPU, 3))) {
+                        clkrstSetClockRate(&s_gpu, orig_gpu_hz);
+                        clkrstCloseSession(&s_gpu);
+                    }
+                }
+                if (emc_clk_changed && orig_emc_hz > 0u) {
+                    ClkrstSession s_emc{};
+                    if (R_SUCCEEDED(clkrstOpenSession(&s_emc, PcvModuleId_EMC, 3))) {
+                        clkrstSetClockRate(&s_emc, orig_emc_hz);
+                        clkrstCloseSession(&s_emc);
+                    }
+                }
+                clkrstExit();
+            }
+            if (apm_changed && R_SUCCEEDED(apmInitialize())) {
+                apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, orig_pcfg_norm);
+                apmExit();
+            }
+        }
+    } clock_guard;
+    {
+        ApmPerformanceMode pm = ApmPerformanceMode_Invalid;
+        u32 pcfg_boost = 0, cpu_hz = 0, cpu_hz_after = 0, gpu_hz = 0, gpu_hz_after = 0, emc_hz = 0, emc_hz_after = 0;
+        Result rc_apm = 0, rc_cpu = 0, rc_gpu = 0, rc_emc = 0;
+        const bool apm_ok = R_SUCCEEDED(apmInitialize());
+        apmGetPerformanceMode(&pm);
+        apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &clock_guard.orig_pcfg_norm);
+        apmGetPerformanceConfiguration(ApmPerformanceMode_Boost, &pcfg_boost);
+
+        if (R_SUCCEEDED(clkrstInitialize())) {
+            ClkrstSession s_cpu{}, s_gpu{}, s_emc{};
+            if (R_SUCCEEDED(clkrstOpenSession(&s_cpu, PcvModuleId_CpuBus, 3))) {
+                clkrstGetClockRate(&s_cpu, &cpu_hz);
+                clock_guard.orig_cpu_hz = cpu_hz;
+                if (cpu_hz > 0u && cpu_hz < 1224000000u) {
+                    rc_cpu = clkrstSetClockRate(&s_cpu, 1224000000u);
+                    if (R_SUCCEEDED(rc_cpu)) clock_guard.cpu_clk_changed = true;
+                }
+                clkrstGetClockRate(&s_cpu, &cpu_hz_after);
+                clkrstCloseSession(&s_cpu);
+            }
+            if (R_SUCCEEDED(clkrstOpenSession(&s_gpu, PcvModuleId_GPU, 3))) {
+                clkrstGetClockRate(&s_gpu, &gpu_hz);
+                clock_guard.orig_gpu_hz = gpu_hz;
+                if (pm == ApmPerformanceMode_Normal && clock_guard.orig_pcfg_norm != 0x00020004u) {
+                    rc_apm = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, 0x00020004u);
+                    if (R_SUCCEEDED(rc_apm)) clock_guard.apm_changed = true;
+                }
+                if (pm == ApmPerformanceMode_Normal && gpu_hz > 0u && gpu_hz < 460800000u) {
+                    rc_gpu = clkrstSetClockRate(&s_gpu, 460800000u);
+                    if (R_SUCCEEDED(rc_gpu)) clock_guard.gpu_clk_changed = true;
+                }
+                clkrstGetClockRate(&s_gpu, &gpu_hz_after);
+                clkrstCloseSession(&s_gpu);
+            }
+            if (R_SUCCEEDED(clkrstOpenSession(&s_emc, PcvModuleId_EMC, 3))) {
+                clkrstGetClockRate(&s_emc, &emc_hz);
+                clock_guard.orig_emc_hz = emc_hz;
+                if (emc_hz > 0u && emc_hz < 1600000000u) {
+                    rc_emc = clkrstSetClockRate(&s_emc, 1600000000u);
+                    if (R_SUCCEEDED(rc_emc)) clock_guard.emc_clk_changed = true;
+                }
+                clkrstGetClockRate(&s_emc, &emc_hz_after);
+                clkrstCloseSession(&s_emc);
+            }
+            clkrstExit();
+        }
+        if (apm_ok) apmExit();
+        trace_stage(1, "Clocks | pm=%d cfgNorm=0x%08X(apmRc=0x%X) cfgBoost=0x%08X cpu=%.1f->%.1fMHz(rc=0x%X) gpu=%.1f->%.1fMHz(rc=0x%X) emc=%.1f->%.1fMHz(rc=0x%X)",
+                    static_cast<int>(pm), clock_guard.orig_pcfg_norm, static_cast<unsigned int>(rc_apm),
+                    pcfg_boost,
+                    static_cast<double>(cpu_hz) * 1e-6, static_cast<double>(cpu_hz_after) * 1e-6,
+                    static_cast<unsigned int>(rc_cpu),
+                    static_cast<double>(gpu_hz) * 1e-6, static_cast<double>(gpu_hz_after) * 1e-6,
+                    static_cast<unsigned int>(rc_gpu),
+                    static_cast<double>(emc_hz) * 1e-6, static_cast<double>(emc_hz_after) * 1e-6,
+                    static_cast<unsigned int>(rc_emc));
+    }
 
     const Result romfs_rc = romfsInit();
     trace_stage(2, "romfsInit rc=0x%08X", static_cast<unsigned int>(romfs_rc));
@@ -216,13 +339,12 @@ int main(int, char**) {
     try {
         zweinx::runtime::Vfs vfs;
         const char* mounted_root = nullptr;
-        if (R_SUCCEEDED(romfs_rc) && vfs.mount_directory("romfs:/") && vfs.resolve("ZWEI2PDX9.exe").has_value()) {
+        if (R_SUCCEEDED(romfs_rc) && vfs.mount_directory_lazy("romfs:/") && vfs.resolve("ZWEI2PDX9.exe").has_value()) {
             mounted_root = "romfs:/";
-        } else if (vfs.mount_directory("sdmc:/switch/ZweiNX") && vfs.resolve("ZWEI2PDX9.exe").has_value()) {
+        } else if (vfs.mount_directory_lazy("sdmc:/switch/ZweiNX") && vfs.resolve("ZWEI2PDX9.exe").has_value()) {
             mounted_root = "sdmc:/switch/ZweiNX";
         }
-        trace_stage(3, "VFS mount=%s | files=%zu",
-                    mounted_root ? mounted_root : "FAILED", vfs.indexed_file_count());
+        trace_stage(3, "VFS lazy mount=%s", mounted_root ? mounted_root : "FAILED");
 
         if (!mounted_root) {
             char buf[320];
@@ -274,6 +396,55 @@ int main(int, char**) {
         trace_stage(8, "Registered %zu functions | %zu IAT bindings",
                     win32->registered_function_count(), win32->bound_import_count());
 
+        constexpr uint32_t kAudioFrames = 1024;
+        constexpr uint32_t kAudioDataBytes = kAudioFrames * 4u;
+        constexpr uint32_t kAudioBufBytes = 0x1000u; // libnx requires 0x1000-aligned audio buffers
+        std::atomic<bool> audio_running{false};
+        std::thread audio_thread;
+        void* audio_raw[2] = {nullptr, nullptr};
+        AudioOutBuffer audio_bufs[2]{};
+        bool audio_started = false;
+        const Result aud_rc = audoutInitialize();
+        if (R_SUCCEEDED(aud_rc)) {
+            audio_raw[0] = std::aligned_alloc(0x1000u, kAudioBufBytes);
+            audio_raw[1] = std::aligned_alloc(0x1000u, kAudioBufBytes);
+            if (audio_raw[0] && audio_raw[1] && R_SUCCEEDED(audoutStartAudioOut())) {
+                audio_started = true;
+                std::memset(audio_raw[0], 0, kAudioBufBytes);
+                std::memset(audio_raw[1], 0, kAudioBufBytes);
+                audio_bufs[0].buffer = audio_raw[0];
+                audio_bufs[0].buffer_size = kAudioBufBytes;
+                audio_bufs[0].data_size = kAudioDataBytes;
+                audio_bufs[1].buffer = audio_raw[1];
+                audio_bufs[1].buffer_size = kAudioBufBytes;
+                audio_bufs[1].data_size = kAudioDataBytes;
+                audio_running.store(true, std::memory_order_release);
+                audio_thread = std::thread([&audio_running, &audio_bufs, mixer = &win32->audio_mixer()]() {
+                    mixer->mix_interleaved_s16(static_cast<int16_t*>(audio_bufs[0].buffer), kAudioFrames, 48000u);
+                    mixer->mix_interleaved_s16(static_cast<int16_t*>(audio_bufs[1].buffer), kAudioFrames, 48000u);
+                    audoutAppendAudioOutBuffer(&audio_bufs[0]);
+                    audoutAppendAudioOutBuffer(&audio_bufs[1]);
+                    while (audio_running.load(std::memory_order_acquire)) {
+                        AudioOutBuffer* released = nullptr;
+                        u32 released_count = 0;
+                        if (R_SUCCEEDED(audoutWaitPlayFinish(&released, &released_count, 50000000ull)) && released) {
+                            if (!audio_running.load(std::memory_order_acquire)) break;
+                            mixer->mix_interleaved_s16(static_cast<int16_t*>(released->buffer), kAudioFrames, 48000u);
+                            audoutAppendAudioOutBuffer(released);
+                        }
+                    }
+                });
+                trace_stage(8, "audout 48kHz stereo thread started");
+            } else {
+                std::free(audio_raw[0]);
+                std::free(audio_raw[1]);
+                audio_raw[0] = audio_raw[1] = nullptr;
+                trace_stage(8, "audout start skipped rc=0x%08X", static_cast<unsigned int>(aud_rc));
+            }
+        } else {
+            trace_stage(8, "audout init skipped rc=0x%08X", static_cast<unsigned int>(aud_rc));
+        }
+
         zweinx::runtime::GuestCtx ctx{};
         ctx.esp = zweinx::runtime::GuestArena::kStackTop;
         ctx.ebp = ctx.esp;
@@ -297,6 +468,18 @@ int main(int, char**) {
                     d3d9->present_count(), d3d9->draw_call_count(), d3d9->created_textures(),
                     shaders_ok ? 1 : 0);
 
+        audio_running.store(false, std::memory_order_release);
+        if (audio_started) {
+            audoutStopAudioOut();
+        }
+        if (audio_thread.joinable()) {
+            audio_thread.join();
+        }
+        std::free(audio_raw[0]);
+        std::free(audio_raw[1]);
+        if (R_SUCCEEDED(aud_rc)) {
+            audoutExit();
+        }
         deko->shutdown();
         trace_stage(12, "Deko3dBackend shutdown complete");
 
