@@ -57,6 +57,7 @@ public:
     void set_input_poll_callback(std::function<void(InputSnapshot&)> cb) { input_poll_cb_ = std::move(cb); }
     void set_trace_imports(bool enable) { trace_imports_ = enable; }
     runtime::DirectSoundMixer& audio_mixer() { return audio_mixer_; }
+    D3D9Hle& d3d9() { return d3d9_; }
 
     void dispatch_import(runtime::GuestCtx& ctx, uint32_t iat_va) override;
     void dispatch_indirect(runtime::GuestCtx& ctx, uint32_t target_va) override;
@@ -121,6 +122,7 @@ private:
         bool is_float = false;
         bool is_primary = false;
         bool is_playing = false;
+        uint32_t mixer_slot = UINT32_MAX;
         std::shared_ptr<DShowSession> dshow;
     };
 

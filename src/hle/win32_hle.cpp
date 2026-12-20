@@ -1722,7 +1722,7 @@ bool Win32Hle::dispatch_aux_com_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
                 sb.is_float = is_float;
                 sb.is_primary = (flags & 1u) != 0;
                 if (!sb.is_primary && sb.buf_va && arena_.in_bounds(sb.buf_va, bsz)) {
-                    audio_mixer_.register_buffer(sb_va, arena_.ptr(sb.buf_va), bsz, rate, ch, bits, is_float);
+                    sb.mixer_slot = audio_mixer_.register_buffer(sb_va, arena_.ptr(sb.buf_va), bsz, rate, ch, bits, is_float);
                 }
                 if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, sb_va);
                 ret_stdcall(ctx, 4, 0);
@@ -1751,7 +1751,7 @@ bool Win32Hle::dispatch_aux_com_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
                     dst.is_primary = src_copy.is_primary;
                     if (dst.buf_va) ++dsound_buf_refs_[dst.buf_va];
                     if (!dst.is_primary && dst.buf_va && arena_.in_bounds(dst.buf_va, dst.buf_size)) {
-                        audio_mixer_.register_buffer(dup_va, arena_.ptr(dst.buf_va), dst.buf_size,
+                        dst.mixer_slot = audio_mixer_.register_buffer(dup_va, arena_.ptr(dst.buf_va), dst.buf_size,
                                                      dst.sample_rate, dst.channels, dst.bits, dst.is_float);
                     }
                 }
@@ -1841,7 +1841,10 @@ bool Win32Hle::dispatch_aux_com_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
             }
             case 9: { // GetStatus(this, pdwStatus)
                 const uint32_t p = read_arg(ctx, 1);
-                const bool playing = obj.is_primary ? obj.is_playing : audio_mixer_.is_playing(this_va);
+                const bool playing = obj.is_primary
+                    ? obj.is_playing
+                    : (obj.mixer_slot != UINT32_MAX ? audio_mixer_.is_playing_slot(obj.mixer_slot)
+                                                    : audio_mixer_.is_playing(this_va));
                 if (arena_.in_bounds(p, 4)) runtime::mem_w32(mem, p, playing ? 1u : 0u);
                 ret_stdcall(ctx, 2, 0);
                 return true;
@@ -2373,6 +2376,10 @@ void Win32Hle::pump_mm_timers() {
 }
 
 void Win32Hle::dispatch_indirect(runtime::GuestCtx& ctx, uint32_t target_va) {
+    if (target_va >= D3D9Hle::kComStubBase && d3d9_.is_com_stub(target_va)) {
+        d3d9_.dispatch_com_stub(ctx, target_va);
+        return;
+    }
     struct DepthGuard {
         uint32_t& d;
         DepthGuard(uint32_t& ref) : d(ref) { ++d; }
@@ -2432,3 +2439,41 @@ void Win32Hle::dispatch_indirect(runtime::GuestCtx& ctx, uint32_t target_va) {
 }
 
 } // namespace zweinx::hle
+
+namespace zweinx::runtime {
+
+void fast_d3d9_set_rs(HleDispatcher* hle, uint32_t state, uint32_t val) {
+    static_cast<hle::Win32Hle*>(hle)->d3d9().set_render_state_fast(state, val);
+}
+uint32_t fast_d3d9_get_rs(HleDispatcher* hle, uint32_t state) {
+    return static_cast<hle::Win32Hle*>(hle)->d3d9().get_render_state_fast(state);
+}
+void fast_d3d9_set_tss(HleDispatcher* hle, uint32_t stage, uint32_t type, uint32_t val) {
+    static_cast<hle::Win32Hle*>(hle)->d3d9().set_tss_fast(stage, type, val);
+}
+void fast_d3d9_set_sampler(HleDispatcher* hle, uint32_t samp, uint32_t type, uint32_t val) {
+    static_cast<hle::Win32Hle*>(hle)->d3d9().set_sampler_fast(samp, type, val);
+}
+void fast_d3d9_set_texture(HleDispatcher* hle, uint32_t stage, uint32_t tex_va) {
+    static_cast<hle::Win32Hle*>(hle)->d3d9().set_texture_fast(stage, tex_va);
+}
+void fast_d3d9_set_vs_const_f(HleDispatcher* hle, uint32_t start, const float* data, uint32_t count) {
+    static_cast<hle::Win32Hle*>(hle)->d3d9().set_vs_const_f_fast(start, data, count);
+}
+void fast_d3d9_set_vs_const_f_va(HleDispatcher* hle, uint32_t start, uint32_t data_va, uint32_t count) {
+    static_cast<hle::Win32Hle*>(hle)->d3d9().set_vs_const_f_va_fast(start, data_va, count);
+}
+void fast_d3d9_set_indices(HleDispatcher* hle, uint32_t ib_va) {
+    static_cast<hle::Win32Hle*>(hle)->d3d9().set_indices_fast(ib_va);
+}
+void fast_d3d9_set_vs(HleDispatcher* hle, uint32_t vs_va) {
+    static_cast<hle::Win32Hle*>(hle)->d3d9().set_vs_fast(vs_va);
+}
+void fast_d3d9_set_stream_source(HleDispatcher* hle, uint32_t stream, uint32_t vb_va, uint32_t offset, uint32_t stride) {
+    static_cast<hle::Win32Hle*>(hle)->d3d9().set_stream_source_fast(stream, vb_va, offset, stride);
+}
+void fast_d3d9_draw_indexed(HleDispatcher* hle, uint32_t ptype, int32_t base_vertex, uint32_t start_index, uint32_t prim_count) {
+    static_cast<hle::Win32Hle*>(hle)->d3d9().draw_indexed_fast(ptype, base_vertex, start_index, prim_count);
+}
+
+} // namespace zweinx::runtime

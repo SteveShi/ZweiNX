@@ -216,14 +216,19 @@ bool Deko3dBackend::load_dksh_file(const std::string& path, dk::Shader& out_shad
 
 void Deko3dBackend::wait_slot(uint32_t slot) {
     if (!frame_submitted_[slot]) return;
+#ifdef ZWEINX_ENABLE_DEBUG
     const uint64_t t0 = armGetSystemTick();
+#endif
     frame_fences_[slot].wait(-1);
+#ifdef ZWEINX_ENABLE_DEBUG
     stat_wait_fence_ns_ += armTicksToNs(armGetSystemTick() - t0);
+#endif
     frame_submitted_[slot] = false;
     on_slot_complete(slot);
 }
 
 void Deko3dBackend::on_slot_complete(uint32_t slot) {
+#ifdef ZWEINX_ENABLE_DEBUG
     if (slot_has_gpu_query_[slot]) {
         const auto* q = reinterpret_cast<const uint64_t*>(
             static_cast<const uint8_t*>(query_memblock_.getCpuAddr()) + slot * (kMaxGpuPasses + 2u) * 16u);
@@ -255,6 +260,7 @@ void Deko3dBackend::on_slot_complete(uint32_t slot) {
 #endif
         slot_has_gpu_query_[slot] = false;
     }
+#endif
     if (slot_epochs_[slot] > completed_epoch_) {
         completed_epoch_ = slot_epochs_[slot];
     }
@@ -312,13 +318,87 @@ void Deko3dBackend::wait_all_idle() {
     ++epoch_;
 }
 
+void Deko3dBackend::set_output_resolution(uint32_t out_w, uint32_t out_h) {
+    if (out_w == 0 || out_h == 0) return;
+    pending_out_w_ = out_w;
+    pending_out_h_ = out_h;
+}
+
+void Deko3dBackend::active_tex_dims(const DkTex& t, uint32_t& pw, uint32_t& ph) const {
+    if (use_scaled_rt_ && t.has_scaled) {
+        pw = t.scaled_w;
+        ph = t.scaled_h;
+    } else {
+        pw = t.width;
+        ph = t.height;
+    }
+}
+
+const dk::Image& Deko3dBackend::active_color_image(const DkTex& t) const {
+    return (use_scaled_rt_ && t.has_scaled) ? t.scaled_image : t.image;
+}
+
+const dk::Image& Deko3dBackend::active_depth_image(const DkTex& t) const {
+    return (use_scaled_rt_ && t.has_scaled_depth) ? t.scaled_depth_image : t.depth_image;
+}
+
+void Deko3dBackend::apply_pending_output_resolution() {
+    if (!initialized_ || in_frame_ || pending_out_w_ == 0 || pending_out_h_ == 0) return;
+    const uint32_t target_w = std::clamp(pending_out_w_, 1u, width_);
+    const uint32_t target_h = std::clamp(pending_out_h_, 1u, height_);
+    if (target_w == out_width_ && target_h == out_height_) return;
+
+    wait_all_idle();
+    out_width_ = target_w;
+    out_height_ = target_h;
+    use_scaled_rt_ = (out_width_ < width_ || out_height_ < height_);
+
+    swapchain_.setCrop(0, 0, static_cast<int32_t>(out_width_), static_cast<int32_t>(out_height_));
+
+    auto* img_descs = reinterpret_cast<dk::ImageDescriptor*>(desc_memblock_.getCpuAddr());
+    bool any_desc = false;
+    for (const DkTex& t : textures_) {
+        if (!t.alive || !t.has_scaled || t.is_depth_only || t.desc_slot == 0) continue;
+        dk::ImageView view{active_color_image(t)};
+        if (t.opaque_alpha) {
+            view.setSwizzle(DkImageSwizzle_Red, DkImageSwizzle_Green, DkImageSwizzle_Blue, DkImageSwizzle_One);
+        }
+        img_descs[t.desc_slot].initialize(view);
+        any_desc = true;
+    }
+    if (any_desc) descriptors_dirty_ = true;
+
+    upload_cmdbuf_.clear();
+    dk::ImageView vfb_view{virtual_fb_};
+    dk::ImageView db_view{depth_buffer_};
+    upload_cmdbuf_.bindRenderTargets(&vfb_view, &db_view);
+    upload_cmdbuf_.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(out_width_), static_cast<float>(out_height_), 0.0f, 1.0f}});
+    upload_cmdbuf_.setScissors(0, {DkScissor{0, 0, out_width_, out_height_}});
+    upload_cmdbuf_.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+    upload_cmdbuf_.clearDepthStencil(true, 1.0f, 0xffu, 0u);
+    upload_cmdbuf_.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    queue_.submitCommands(upload_cmdbuf_.finishList());
+    queue_.waitIdle();
+    reset_cmdbuf_if_overflowed(-1);
+
+    rt_dirty_ = true;
+    images_dirty_ = true;
+#ifdef ZWEINX_ENABLE_DEBUG
+    std::printf("[Deko3d] output resolution -> %ux%u (logical=%ux%u scaled_rt=%d)\n",
+                out_width_, out_height_, width_, height_, use_scaled_rt_ ? 1 : 0);
+    std::fflush(stdout);
+#endif
+}
+
 void Deko3dBackend::ensure_in_frame() {
     if (!initialized_ || in_frame_) return;
+    apply_pending_output_resolution();
     flush_upload_batch();
     wait_slot(frame_slot_);
     cur_cmdbuf().clear();
     in_frame_ = true;
     slot_epochs_[frame_slot_] = epoch_;
+#ifdef ZWEINX_ENABLE_DEBUG
     {
         const DkGpuAddr qbase = query_memblock_.getGpuAddr() + frame_slot_ * (kMaxGpuPasses + 2u) * 16u;
 #ifdef ZWEINX_PROFILE_RECOMP
@@ -332,6 +412,7 @@ void Deko3dBackend::ensure_in_frame() {
 #endif
         cur_cmdbuf().reportCounter(DkCounter_TimestampPipelineTop, qbase);
     }
+#endif
     bind_frame_base_state();
     bind_active_render_target();
     rt_dirty_ = false;
@@ -500,9 +581,12 @@ void Deko3dBackend::bind_active_render_target() {
     auto resolve_shared_depth = [&](uint32_t cw, uint32_t ch) -> const dk::Image* {
         if (active_ds_ == UINT32_MAX) return nullptr;
         if (active_ds_ != 0 && active_ds_ < textures_.size() && textures_[active_ds_].alive &&
-            textures_[active_ds_].has_depth &&
-            textures_[active_ds_].width >= cw && textures_[active_ds_].height >= ch) {
-            return &textures_[active_ds_].depth_image;
+            textures_[active_ds_].has_depth) {
+            uint32_t dw = 0, dh = 0;
+            active_tex_dims(textures_[active_ds_], dw, dh);
+            if (dw >= cw && dh >= ch) {
+                return &active_depth_image(textures_[active_ds_]);
+            }
         }
         return nullptr;
     };
@@ -510,14 +594,16 @@ void Deko3dBackend::bind_active_render_target() {
     if (active_rt_ != 0 && active_rt_ < textures_.size() &&
         textures_[active_rt_].alive && textures_[active_rt_].render_target && !textures_[active_rt_].is_depth_only) {
         const DkTex& rt = textures_[active_rt_];
-        dk::ImageView color_target{rt.image};
+        uint32_t pw = 0, ph = 0;
+        active_tex_dims(rt, pw, ph);
+        dk::ImageView color_target{active_color_image(rt)};
         const dk::Image* dimg = nullptr;
         if (active_ds_ == UINT32_MAX) {
             dimg = nullptr;
-        } else if (const dk::Image* shared = resolve_shared_depth(rt.width, rt.height)) {
+        } else if (const dk::Image* shared = resolve_shared_depth(pw, ph)) {
             dimg = shared;
         } else if (rt.has_depth) {
-            dimg = &rt.depth_image;
+            dimg = &active_depth_image(rt);
         }
         if (dimg) {
             dk::ImageView depth_target{*dimg};
@@ -525,8 +611,8 @@ void Deko3dBackend::bind_active_render_target() {
         } else {
             cb.bindRenderTargets(&color_target, nullptr);
         }
-        const DkViewport vp{0.0f, 0.0f, static_cast<float>(rt.width), static_cast<float>(rt.height), 0.0f, 1.0f};
-        const DkScissor sc{0, 0, rt.width, rt.height};
+        const DkViewport vp{0.0f, 0.0f, static_cast<float>(pw), static_cast<float>(ph), 0.0f, 1.0f};
+        const DkScissor sc{0, 0, pw, ph};
         cb.setViewports(0, {vp});
         cb.setScissors(0, {sc});
         return;
@@ -534,43 +620,51 @@ void Deko3dBackend::bind_active_render_target() {
 
     dk::ImageView color_target{virtual_fb_};
     const dk::Image* dimg = (active_ds_ == UINT32_MAX) ? nullptr
-                                                       : (resolve_shared_depth(width_, height_) ? resolve_shared_depth(width_, height_) : &depth_buffer_);
+                                                       : (resolve_shared_depth(out_width_, out_height_) ? resolve_shared_depth(out_width_, out_height_) : &depth_buffer_);
     if (dimg) {
         dk::ImageView depth_target{*dimg};
         cb.bindRenderTargets(&color_target, &depth_target);
     } else {
         cb.bindRenderTargets(&color_target, nullptr);
     }
-    const DkViewport vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
-    const DkScissor sc{0, 0, width_, height_};
+    const DkViewport vp{0.0f, 0.0f, static_cast<float>(out_width_), static_cast<float>(out_height_), 0.0f, 1.0f};
+    const DkScissor sc{0, 0, out_width_, out_height_};
     cb.setViewports(0, {vp});
     cb.setScissors(0, {sc});
 }
 
 void Deko3dBackend::apply_active_viewport_scissor() {
     auto& cb = cur_cmdbuf();
-    uint32_t rw = width_, rh = height_;
+    uint32_t log_w = width_, log_h = height_;
+    uint32_t phys_w = out_width_, phys_h = out_height_;
     if (active_rt_ != 0 && active_rt_ < textures_.size() &&
         textures_[active_rt_].alive && textures_[active_rt_].render_target && !textures_[active_rt_].is_depth_only) {
-        rw = textures_[active_rt_].width;
-        rh = textures_[active_rt_].height;
+        const DkTex& rt = textures_[active_rt_];
+        log_w = rt.width;
+        log_h = rt.height;
+        active_tex_dims(rt, phys_w, phys_h);
     }
     if (has_custom_vp_) {
-        const DkViewport dkvp{current_vp_.x, current_vp_.y, current_vp_.width, current_vp_.height,
-                              current_vp_.min_depth, current_vp_.max_depth};
-        const uint32_t sx = current_vp_.x > 0.0f ? static_cast<uint32_t>(current_vp_.x) : 0u;
-        const uint32_t sy = current_vp_.y > 0.0f ? static_cast<uint32_t>(current_vp_.y) : 0u;
-        const uint32_t sw = current_vp_.width > 0.0f ? static_cast<uint32_t>(current_vp_.width) : 0u;
-        const uint32_t sh = current_vp_.height > 0.0f ? static_cast<uint32_t>(current_vp_.height) : 0u;
-        const uint32_t cx = std::min(sx, rw);
-        const uint32_t cy = std::min(sy, rh);
-        const uint32_t cw = std::min(sw, rw - cx);
-        const uint32_t ch = std::min(sh, rh - cy);
+        const float sx = (log_w > 0u) ? (static_cast<float>(phys_w) / static_cast<float>(log_w)) : 1.0f;
+        const float sy = (log_h > 0u) ? (static_cast<float>(phys_h) / static_cast<float>(log_h)) : 1.0f;
+        const float vx = current_vp_.x * sx;
+        const float vy = current_vp_.y * sy;
+        const float vw = current_vp_.width * sx;
+        const float vh = current_vp_.height * sy;
+        const DkViewport dkvp{vx, vy, vw, vh, current_vp_.min_depth, current_vp_.max_depth};
+        const uint32_t sx0 = vx > 0.0f ? static_cast<uint32_t>(vx) : 0u;
+        const uint32_t sy0 = vy > 0.0f ? static_cast<uint32_t>(vy) : 0u;
+        const uint32_t ex0 = (vx + vw) > 0.0f ? static_cast<uint32_t>(vx + vw + 0.999f) : 0u;
+        const uint32_t ey0 = (vy + vh) > 0.0f ? static_cast<uint32_t>(vy + vh + 0.999f) : 0u;
+        const uint32_t cx = std::min(sx0, phys_w);
+        const uint32_t cy = std::min(sy0, phys_h);
+        const uint32_t cw = std::min(ex0 > cx ? (ex0 - cx) : 0u, phys_w - cx);
+        const uint32_t ch = std::min(ey0 > cy ? (ey0 - cy) : 0u, phys_h - cy);
         cb.setViewports(0, {dkvp});
         cb.setScissors(0, {DkScissor{cx, cy, cw, ch}});
     } else {
-        cb.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(rw), static_cast<float>(rh), 0.0f, 1.0f}});
-        cb.setScissors(0, {DkScissor{0, 0, rw, rh}});
+        cb.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(phys_w), static_cast<float>(phys_h), 0.0f, 1.0f}});
+        cb.setScissors(0, {DkScissor{0, 0, phys_w, phys_h}});
     }
 }
 
@@ -614,8 +708,18 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
     if (initialized_) return true;
     width_ = width;
     height_ = height;
-    std::printf("[Deko3d] init %ux%u start\n", width_, height_);
+    if (pending_out_w_ == 0 || pending_out_h_ == 0) {
+        pending_out_w_ = width_;
+        pending_out_h_ = height_;
+    }
+    out_width_ = std::clamp(pending_out_w_, 1u, width_);
+    out_height_ = std::clamp(pending_out_h_, 1u, height_);
+    use_scaled_rt_ = (out_width_ < width_ || out_height_ < height_);
+#ifdef ZWEINX_ENABLE_DEBUG
+    std::printf("[Deko3d] init logical=%ux%u output=%ux%u (scaled_rt=%d) start\n",
+                width_, height_, out_width_, out_height_, use_scaled_rt_ ? 1 : 0);
     std::fflush(stdout);
+#endif
 
     device_ = dk::DeviceMaker{}
         .setFlags(DkDeviceFlags_DepthMinusOneToOne | DkDeviceFlags_OriginUpperLeft)
@@ -659,8 +763,8 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
     depth_buffer_.initialize(depth_layout, fb_memblock_, kNumFramebuffers * fb_size + vfb_size);
 
     NWindow* nwin = nwindowGetDefault();
-    nwindowSetDimensions(nwin, width_, height_);
     swapchain_ = dk::SwapchainMaker{device_, nwin, swap_imgs}.create();
+    swapchain_.setCrop(0, 0, static_cast<int32_t>(out_width_), static_cast<int32_t>(out_height_));
 
     tex_memblock_ = dk::MemBlockMaker{device_, kTexPoolSize}
         .setFlags(DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image)
@@ -678,10 +782,12 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached)
         .create();
 
+#ifdef ZWEINX_ENABLE_DEBUG
     query_memblock_ = dk::MemBlockMaker{device_, DK_MEMBLOCK_ALIGNMENT}
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached)
         .create();
     std::memset(query_memblock_.getCpuAddr(), 0, DK_MEMBLOCK_ALIGNMENT);
+#endif
 
     upload_cmd_memblock_ = dk::MemBlockMaker{device_, kUploadCmdSize}
         .setFlags(DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached)
@@ -730,17 +836,25 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
         staging_cursors_[i] = 0;
     }
 
-    // 16 samplers: bit0=clampU, bit1=clampV, bit2=pointFilter, bit3=noMip.
+    // 64 samplers: bits0..1=wrapU, bits2..3=wrapV, bit4=pointFilter, bit5=noMip.
+    auto map_wrap_bits = [](uint32_t bits) -> DkWrapMode {
+        switch (bits & 3u) {
+            case 1u: return DkWrapMode_MirroredRepeat;
+            case 2u: return DkWrapMode_ClampToEdge;
+            case 3u: return DkWrapMode_ClampToBorder;
+            default: return DkWrapMode_Repeat;
+        }
+    };
     auto* samp_descs = reinterpret_cast<dk::SamplerDescriptor*>(
         static_cast<uint8_t*>(desc_memblock_.getCpuAddr()) + sampler_set_offset_);
-    for (uint32_t si = 0; si < 16u; ++si) {
+    for (uint32_t si = 0; si < kMaxSamplers; ++si) {
         dk::Sampler s;
-        const DkFilter flt = (si & 4u) ? DkFilter_Nearest : DkFilter_Linear;
-        const bool no_mip = (si & 8u) != 0u;
+        const DkFilter flt = (si & 16u) ? DkFilter_Nearest : DkFilter_Linear;
+        const bool no_mip = (si & 32u) != 0u;
         s.setFilter(flt, flt, no_mip ? DkMipFilter_None : DkMipFilter_Nearest);
         s.setLodBias(no_mip ? 0.0f : -0.5f);
-        s.setWrapMode((si & 1u) ? DkWrapMode_ClampToEdge : DkWrapMode_Repeat,
-                      (si & 2u) ? DkWrapMode_ClampToEdge : DkWrapMode_Repeat,
+        s.setWrapMode(map_wrap_bits(si & 3u),
+                      map_wrap_bits((si >> 2) & 3u),
                       DkWrapMode_Repeat);
         samp_descs[si].initialize(s);
     }
@@ -852,11 +966,17 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
     self_copy_off_ = self_copy_size_ = self_copy_w_ = self_copy_h_ = self_copy_desc_slot_ = 0;
     self_copy_opaque_ = false;
     rt_dirty_ = false;
+#ifdef ZWEINX_ENABLE_DEBUG
     std::printf("[Deko3d] init complete | vs_ok=%d fs_ok=%d mesh_ff=%d opaque=%d/%d quad4uv=%d preloaded=%u/%zu\n",
                 vs_ok ? 1 : 0, fs_ok ? 1 : 0, mesh_ff_loaded_ ? 1 : 0,
                 mesh_ff_opaque_loaded_ ? 1 : 0, default_ui_opaque_loaded_ ? 1 : 0,
                 quad_4uv_loaded_ ? 1 : 0, preloaded, zweinx::shaders::kEmbeddedShaderCount);
     std::fflush(stdout);
+#else
+    (void)vs_ok;
+    (void)fs_ok;
+    (void)preloaded;
+#endif
 
     return true;
 }
@@ -878,7 +998,9 @@ void Deko3dBackend::shutdown() {
     }
     data_memblock_.destroy();
     upload_cmd_memblock_.destroy();
+#ifdef ZWEINX_ENABLE_DEBUG
     query_memblock_.destroy();
+#endif
     desc_memblock_.destroy();
     code_memblock_.destroy();
     tex_memblock_.destroy();
@@ -909,12 +1031,17 @@ void Deko3dBackend::end_frame_and_present() {
     auto& cb = cur_cmdbuf();
     cb.tiledCacheOp(DkTiledCacheOp_Flush);
     cb.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+#ifdef ZWEINX_ENABLE_DEBUG
     const uint64_t acq_t0 = armGetSystemTick();
+#endif
     const int swap_slot = queue_.acquireImage(swapchain_);
+#ifdef ZWEINX_ENABLE_DEBUG
     stat_wait_acq_ns_ += armTicksToNs(armGetSystemTick() - acq_t0);
-    const DkImageRect full_rect{0, 0, 0, width_, height_, 1};
-    cb.copyImage(dk::ImageView{virtual_fb_}, full_rect, dk::ImageView{framebuffers_[swap_slot]}, full_rect);
+#endif
+    const DkImageRect out_rect{0, 0, 0, out_width_, out_height_, 1};
+    cb.copyImage(dk::ImageView{virtual_fb_}, out_rect, dk::ImageView{framebuffers_[swap_slot]}, out_rect);
     cb.barrier(DkBarrier_Full, DkInvalidateFlags_L2Cache);
+#ifdef ZWEINX_ENABLE_DEBUG
     {
         const DkGpuAddr qbase = query_memblock_.getGpuAddr() + frame_slot_ * (kMaxGpuPasses + 2u) * 16u;
 #ifdef ZWEINX_PROFILE_RECOMP
@@ -928,6 +1055,7 @@ void Deko3dBackend::end_frame_and_present() {
         slot_has_gpu_query_[frame_slot_] = true;
 #endif
     }
+#endif
     cb.signalFence(frame_fences_[frame_slot_], false);
     queue_.submitCommands(cb.finishList());
     queue_.presentImage(swapchain_, swap_slot);
@@ -938,6 +1066,7 @@ void Deko3dBackend::end_frame_and_present() {
     rt_dirty_ = false;
     frame_slot_ = (frame_slot_ + 1u) % kMaxInFlight;
 
+#ifdef ZWEINX_ENABLE_DEBUG
     static uint32_t s_present_log = 0;
     ++s_present_log;
     ++stat_frames_;
@@ -958,17 +1087,25 @@ void Deko3dBackend::end_frame_and_present() {
         const double gpu_ms = (stat_gpu_frames_ > 0u)
                                   ? ((static_cast<double>(stat_gpu_ns_) * 1e-6) / static_cast<double>(stat_gpu_frames_))
                                   : 0.0;
-        std::printf("[Deko3d] frame #%u | fps=%.1f (cpu=%.1fms gpu=%.1fms d3d9=%.1fms waitF=%.1fms waitA=%.1fms) | draws/f=%u tris/f=%u | selfCopy/f=%u | rtsw/f=%u | bufKB/f=%llu | texUp/f=%u | midFlush=%u | texPool=%u MiB | dataPool=%u MiB\n",
-                    s_present_log, fps, cpu_ms, gpu_ms, d3d9_ms, wait_f_ms, wait_a_ms,
-                    stat_draws_ / fdiv,
-                    stat_tris_ / fdiv,
-                    stat_self_copy_ / fdiv,
-                    stat_rtsw_ / fdiv,
-                    static_cast<unsigned long long>((stat_buf_bytes_ / fdiv) / 1024ull),
-                    stat_tex_up_ / fdiv,
-                    stat_mid_flush_,
-                    tex_pool_.used_bytes / (1024u * 1024u),
-                    data_pool_.used_bytes / (1024u * 1024u));
+        char perf_line[384];
+        std::snprintf(perf_line, sizeof(perf_line),
+                      "[Deko3d] frame #%u out=%ux%u | fps=%.1f (cpu=%.1fms gpu=%.1fms d3d9=%.1fms waitF=%.1fms waitA=%.1fms) | draws/f=%u tris/f=%u | selfCopy/f=%u | rtsw/f=%u | bufKB/f=%llu | texUp/f=%u | midFlush=%u | texPool=%u MiB | dataPool=%u MiB",
+                      s_present_log, out_width_, out_height_, fps, cpu_ms, gpu_ms, d3d9_ms, wait_f_ms, wait_a_ms,
+                      stat_draws_ / fdiv,
+                      stat_tris_ / fdiv,
+                      stat_self_copy_ / fdiv,
+                      stat_rtsw_ / fdiv,
+                      static_cast<unsigned long long>((stat_buf_bytes_ / fdiv) / 1024ull),
+                      stat_tex_up_ / fdiv,
+                      stat_mid_flush_,
+                      tex_pool_.used_bytes / (1024u * 1024u),
+                      data_pool_.used_bytes / (1024u * 1024u));
+        std::printf("%s\n", perf_line);
+        if (std::FILE* pfp = std::fopen("sdmc:/switch/ZweiNX/perf.log", s_present_log == 1u ? "w" : "a")) {
+            std::fputs(perf_line, pfp);
+            std::fputc('\n', pfp);
+            std::fclose(pfp);
+        }
 #ifdef ZWEINX_PROFILE_RECOMP
         if (last_pass_count_ > 0u) {
             std::printf("[GPU-PASS] opq=%u af0=%u af5=%u(bl=%u ar=%u tt=%u zw0=%u bn=%u fast=%u c=%u/%u/%u) |",
@@ -1001,6 +1138,7 @@ void Deko3dBackend::end_frame_and_present() {
         stat_d3d9_ns_ = 0;
     }
     zweinx::runtime::prof::on_frame_end(s_present_log, draws_per_f_snapshot, do_log);
+#endif
 }
 
 void Deko3dBackend::set_viewport(const Viewport& vp) {
@@ -1015,12 +1153,16 @@ void Deko3dBackend::clear(uint32_t flags, uint32_t argb, float depth, uint8_t st
     ensure_in_frame();
     flush_render_target();
     bool clamped_rt_clear = false;
-    uint32_t full_rw = width_, full_rh = height_;
+    uint32_t full_rw = out_width_, full_rh = out_height_;
     if (!has_custom_vp_ && active_rt_ != 0 && active_rt_ < textures_.size() && textures_[active_rt_].alive &&
         textures_[active_rt_].width > width_ && textures_[active_rt_].height > height_) {
-        full_rw = textures_[active_rt_].width;
-        full_rh = textures_[active_rt_].height;
-        cur_cmdbuf().setScissors(0, {DkScissor{0, 0, width_, height_}});
+        const DkTex& rt = textures_[active_rt_];
+        active_tex_dims(rt, full_rw, full_rh);
+        const uint32_t cw = std::min(full_rw, static_cast<uint32_t>(
+            (static_cast<uint64_t>(width_) * full_rw + rt.width - 1u) / rt.width));
+        const uint32_t ch = std::min(full_rh, static_cast<uint32_t>(
+            (static_cast<uint64_t>(height_) * full_rh + rt.height - 1u) / rt.height));
+        cur_cmdbuf().setScissors(0, {DkScissor{0, 0, cw, ch}});
         clamped_rt_clear = true;
     }
     if (flags & 1u) {
@@ -1093,20 +1235,39 @@ void Deko3dBackend::update_buffer(BufferHandle h, size_t offset, const void* dat
         return;
     }
     if (offset + size > b.size) return;
-    b.v2_alpha_scanned = false;
-    b.all_v2_alpha_one = false;
+    const bool full_replace = (offset == 0u && size == b.size);
+    if (full_replace && !b.is_index && size >= 48u && (size % 112u == 0u)) {
+        const auto* cpu_bytes = static_cast<const uint8_t*>(data);
+        bool all_one = true;
+        for (size_t pos = 44u; pos + 4u <= size; pos += 112u) {
+            float a = 0.0f;
+            std::memcpy(&a, cpu_bytes + pos, 4u);
+            if (!(a >= 0.996f)) {
+                all_one = false;
+                break;
+            }
+        }
+        b.all_v2_alpha_one = all_one;
+        b.v2_alpha_stride = 112u;
+        b.v2_alpha_scanned = true;
+    } else {
+        b.v2_alpha_scanned = false;
+        b.all_v2_alpha_one = false;
+    }
     const bool need_rename = (b.used_epoch > completed_epoch_) || (b.active_in_ring && b.active_ring_slot != frame_slot_);
     if (need_rename) {
         if (b.shadow.size() != b.size) {
             b.shadow.resize(b.size);
-            if (b.active_in_ring) {
-                std::memcpy(b.shadow.data(),
-                            static_cast<const uint8_t*>(dynamic_ring_memblocks_[b.active_ring_slot].getCpuAddr()) + b.active_offset,
-                            b.size);
-            } else {
-                std::memcpy(b.shadow.data(),
-                            static_cast<const uint8_t*>(data_memblock_.getCpuAddr()) + b.offset,
-                            b.size);
+            if (!full_replace) {
+                if (b.active_in_ring) {
+                    std::memcpy(b.shadow.data(),
+                                static_cast<const uint8_t*>(dynamic_ring_memblocks_[b.active_ring_slot].getCpuAddr()) + b.active_offset,
+                                b.size);
+                } else {
+                    std::memcpy(b.shadow.data(),
+                                static_cast<const uint8_t*>(data_memblock_.getCpuAddr()) + b.offset,
+                                b.size);
+                }
             }
         }
         std::memcpy(b.shadow.data() + offset, data, size);
@@ -1114,7 +1275,7 @@ void Deko3dBackend::update_buffer(BufferHandle h, size_t offset, const void* dat
         const uint32_t off = ring_alloc(b.size);
         if (off != UINT32_MAX) {
             auto* ring_cpu = static_cast<uint8_t*>(dynamic_ring_memblocks_[frame_slot_].getCpuAddr());
-            std::memcpy(ring_cpu + off, b.shadow.data(), b.size);
+            std::memcpy(ring_cpu + off, full_replace ? data : b.shadow.data(), b.size);
             if (!b.active_in_ring || b.active_ring_slot != frame_slot_) {
                 slot_renamed_[frame_slot_].push_back(h);
             }
@@ -1195,25 +1356,52 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
         tex.render_target = true;
         tex.has_depth = true;
         tex.is_depth_only = true;
+        if (width >= width_ && height >= height_) {
+            const uint32_t sw = std::max(1u, static_cast<uint32_t>((static_cast<uint64_t>(width) * 2u + 2u) / 3u));
+            const uint32_t sh = std::max(1u, static_cast<uint32_t>((static_cast<uint64_t>(height) * 2u + 2u) / 3u));
+            dk::ImageLayout sdlayout;
+            dk::ImageLayoutMaker{device_}
+                .setFlags(DkImageFlags_UsageRender | DkImageFlags_HwCompression)
+                .setFormat(DkImageFormat_Z24S8)
+                .setDimensions(sw, sh)
+                .initialize(sdlayout);
+            const uint32_t sdalign = std::max<uint32_t>(static_cast<uint32_t>(sdlayout.getAlignment()), 256u);
+            const uint32_t sdsz = static_cast<uint32_t>(sdlayout.getSize());
+            uint32_t sdoff = tex_pool_.alloc(sdsz, sdalign);
+            if (sdoff == UINT32_MAX) {
+                wait_all_idle();
+                sdoff = tex_pool_.alloc(sdsz, sdalign);
+            }
+            if (sdoff != UINT32_MAX) {
+                tex.scaled_depth_image.initialize(sdlayout, tex_memblock_, sdoff);
+                tex.scaled_depth_off = sdoff;
+                tex.scaled_depth_size = sdsz;
+                tex.scaled_w = sw;
+                tex.scaled_h = sh;
+                tex.has_scaled = true;
+                tex.has_scaled_depth = true;
+            }
+        }
+        auto clear_depth_img = [](dk::CmdBuf& cmd, const dk::Image& img, uint32_t w, uint32_t h) {
+            dk::ImageView dv{img};
+            cmd.bindRenderTargets({}, &dv);
+            cmd.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f}});
+            cmd.setScissors(0, {DkScissor{0, 0, w, h}});
+            cmd.clearDepthStencil(true, 1.0f, 0xffu, 0u);
+        };
         if (in_frame_) {
             auto& cb = cur_cmdbuf();
             cb.tiledCacheOp(DkTiledCacheOp_Flush);
-            dk::ImageView dv{tex.depth_image};
-            cb.bindRenderTargets({}, &dv);
-            cb.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f}});
-            cb.setScissors(0, {DkScissor{0, 0, width, height}});
-            cb.clearDepthStencil(true, 1.0f, 0xffu, 0u);
+            clear_depth_img(cb, tex.depth_image, width, height);
+            if (tex.has_scaled_depth) clear_depth_img(cb, tex.scaled_depth_image, tex.scaled_w, tex.scaled_h);
             cb.tiledCacheOp(DkTiledCacheOp_Flush);
             cb.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
             rt_dirty_ = true;
         } else {
             wait_all_idle();
             upload_cmdbuf_.clear();
-            dk::ImageView dv{tex.depth_image};
-            upload_cmdbuf_.bindRenderTargets({}, &dv);
-            upload_cmdbuf_.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f}});
-            upload_cmdbuf_.setScissors(0, {DkScissor{0, 0, width, height}});
-            upload_cmdbuf_.clearDepthStencil(true, 1.0f, 0xffu, 0u);
+            clear_depth_img(upload_cmdbuf_, tex.depth_image, width, height);
+            if (tex.has_scaled_depth) clear_depth_img(upload_cmdbuf_, tex.scaled_depth_image, tex.scaled_w, tex.scaled_h);
             upload_cmdbuf_.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
             queue_.submitCommands(upload_cmdbuf_.finishList());
             queue_.waitIdle();
@@ -1305,37 +1493,82 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
             tex.depth_size = dsz;
             tex.has_depth = true;
         }
+        if (width >= width_ && height >= height_) {
+            const uint32_t sw = std::max(1u, static_cast<uint32_t>((static_cast<uint64_t>(width) * 2u + 2u) / 3u));
+            const uint32_t sh = std::max(1u, static_cast<uint32_t>((static_cast<uint64_t>(height) * 2u + 2u) / 3u));
+            dk::ImageLayout slayout;
+            dk::ImageLayoutMaker{device_}
+                .setFlags(img_flags)
+                .setFormat(dk_fmt)
+                .setDimensions(sw, sh)
+                .setMipLevels(1u)
+                .initialize(slayout);
+            const uint32_t salign = std::max<uint32_t>(static_cast<uint32_t>(slayout.getAlignment()), 256u);
+            const uint32_t ssz = static_cast<uint32_t>(slayout.getSize());
+            uint32_t soff = tex_pool_.alloc(ssz, salign);
+            if (soff == UINT32_MAX) {
+                wait_all_idle();
+                soff = tex_pool_.alloc(ssz, salign);
+            }
+            if (soff != UINT32_MAX) {
+                tex.scaled_image.initialize(slayout, tex_memblock_, soff);
+                tex.scaled_color_off = soff;
+                tex.scaled_color_size = ssz;
+                tex.scaled_w = sw;
+                tex.scaled_h = sh;
+                tex.has_scaled = true;
+
+                dk::ImageLayout sdlayout;
+                dk::ImageLayoutMaker{device_}
+                    .setFlags(DkImageFlags_UsageRender | DkImageFlags_HwCompression)
+                    .setFormat(DkImageFormat_Z24S8)
+                    .setDimensions(sw, sh)
+                    .initialize(sdlayout);
+                const uint32_t sdalign = std::max<uint32_t>(static_cast<uint32_t>(sdlayout.getAlignment()), 256u);
+                const uint32_t sdsz = static_cast<uint32_t>(sdlayout.getSize());
+                uint32_t sdoff = tex_pool_.alloc(sdsz, sdalign);
+                if (sdoff == UINT32_MAX) {
+                    wait_all_idle();
+                    sdoff = tex_pool_.alloc(sdsz, sdalign);
+                }
+                if (sdoff != UINT32_MAX) {
+                    tex.scaled_depth_image.initialize(sdlayout, tex_memblock_, sdoff);
+                    tex.scaled_depth_off = sdoff;
+                    tex.scaled_depth_size = sdsz;
+                    tex.has_scaled_depth = true;
+                }
+            }
+        }
+        auto clear_rt_pair = [&](dk::CmdBuf& cmd, const dk::Image& cimg, const dk::Image* dimg, uint32_t w, uint32_t h) {
+            dk::ImageView cv{cimg};
+            if (dimg) {
+                dk::ImageView dv{*dimg};
+                cmd.bindRenderTargets(&cv, &dv);
+            } else {
+                cmd.bindRenderTargets(&cv, nullptr);
+            }
+            cmd.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f}});
+            cmd.setScissors(0, {DkScissor{0, 0, w, h}});
+            cmd.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, opaque_alpha ? 1.0f : 0.0f);
+            if (dimg) cmd.clearDepthStencil(true, 1.0f, 0xffu, 0u);
+        };
         if (in_frame_) {
             auto& cb = cur_cmdbuf();
             cb.tiledCacheOp(DkTiledCacheOp_Flush);
-            dk::ImageView color_view{tex.image};
-            if (tex.has_depth) {
-                dk::ImageView depth_view{tex.depth_image};
-                cb.bindRenderTargets(&color_view, &depth_view);
-            } else {
-                cb.bindRenderTargets(&color_view, nullptr);
+            clear_rt_pair(cb, tex.image, tex.has_depth ? &tex.depth_image : nullptr, width, height);
+            if (tex.has_scaled) {
+                clear_rt_pair(cb, tex.scaled_image, tex.has_scaled_depth ? &tex.scaled_depth_image : nullptr, tex.scaled_w, tex.scaled_h);
             }
-            cb.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f}});
-            cb.setScissors(0, {DkScissor{0, 0, width, height}});
-            cb.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, opaque_alpha ? 1.0f : 0.0f);
-            if (tex.has_depth) cb.clearDepthStencil(true, 1.0f, 0xffu, 0u);
             cb.tiledCacheOp(DkTiledCacheOp_Flush);
             cb.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
             rt_dirty_ = true;
         } else {
             wait_all_idle();
             upload_cmdbuf_.clear();
-            dk::ImageView color_view{tex.image};
-            if (tex.has_depth) {
-                dk::ImageView depth_view{tex.depth_image};
-                upload_cmdbuf_.bindRenderTargets(&color_view, &depth_view);
-            } else {
-                upload_cmdbuf_.bindRenderTargets(&color_view, nullptr);
+            clear_rt_pair(upload_cmdbuf_, tex.image, tex.has_depth ? &tex.depth_image : nullptr, width, height);
+            if (tex.has_scaled) {
+                clear_rt_pair(upload_cmdbuf_, tex.scaled_image, tex.has_scaled_depth ? &tex.scaled_depth_image : nullptr, tex.scaled_w, tex.scaled_h);
             }
-            upload_cmdbuf_.setViewports(0, {DkViewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f}});
-            upload_cmdbuf_.setScissors(0, {DkScissor{0, 0, width, height}});
-            upload_cmdbuf_.clearColor(0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, opaque_alpha ? 1.0f : 0.0f);
-            if (tex.has_depth) upload_cmdbuf_.clearDepthStencil(true, 1.0f, 0xffu, 0u);
             upload_cmdbuf_.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
             queue_.submitCommands(upload_cmdbuf_.finishList());
             queue_.waitIdle();
@@ -1345,7 +1578,7 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
     }
 
     auto* img_descs = reinterpret_cast<dk::ImageDescriptor*>(desc_memblock_.getCpuAddr());
-    dk::ImageView desc_view{tex.image};
+    dk::ImageView desc_view{active_color_image(tex)};
     if (opaque_alpha) {
         desc_view.setSwizzle(DkImageSwizzle_Red, DkImageSwizzle_Green, DkImageSwizzle_Blue, DkImageSwizzle_One);
     }
@@ -1441,6 +1674,12 @@ bool Deko3dBackend::read_texture(TextureHandle h, uint8_t* rgba_out, size_t size
         wait_all_idle();
     }
     upload_cmdbuf_.clear();
+    if (use_scaled_rt_ && t.has_scaled) {
+        const DkImageRect src_rect{0, 0, 0, t.scaled_w, t.scaled_h, 1};
+        const DkImageRect dst_rect{0, 0, 0, t.width, t.height, 1};
+        upload_cmdbuf_.blitImage(dk::ImageView{t.scaled_image}, src_rect, dk::ImageView{t.image}, dst_rect, DkBlitFlag_FilterLinear);
+        upload_cmdbuf_.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    }
     dk::ImageView view{t.image};
     const DkCopyBuf dst{staging_memblocks_[0].getGpuAddr(), 0, 0};
     const DkImageRect rect{0, 0, 0, t.width, t.height, 1};
@@ -1469,6 +1708,16 @@ void Deko3dBackend::destroy_texture(TextureHandle h) {
     r.sz1 = t.depth_size;
     r.desc_slot = t.desc_slot;
     retire_queues_[frame_slot_].push_back(r);
+    if (t.scaled_color_size > 0 || t.scaled_depth_size > 0) {
+        RetiredResource rs{};
+        rs.is_tex = true;
+        rs.off0 = t.scaled_color_off;
+        rs.sz0 = t.scaled_color_size;
+        rs.off1 = t.scaled_depth_off;
+        rs.sz1 = t.scaled_depth_size;
+        rs.desc_slot = 0;
+        retire_queues_[frame_slot_].push_back(rs);
+    }
     textures_[h].alive = false;
     free_tex_handles_.push_back(h);
 }
@@ -1510,8 +1759,10 @@ static bool is_std_mod_pair(int pk) {
 
 static bool is_planar_clip_vs(uint32_t sid) {
     switch (sid) {
+        case 13u: case 15u: case 18u:
         case 36u: case 37u: case 38u: case 42u: case 48u: case 49u:
-        case 51u: case 53u: case 59u: case 62u: case 63u: case 68u:
+        case 51u: case 53u: case 55u: case 57u: case 59u: case 62u: case 63u: case 68u:
+        case 69u: case 70u: case 71u: case 72u:
             return true;
         default:
             return false;
@@ -1523,17 +1774,17 @@ bool Deko3dBackend::is_opaque_draw() const {
     if (afunc <= 0 || afunc >= 8) return true;
     const float aref = ps_consts_[19u * 4u + 1u];
     if (afunc == 7 && aref <= 0.001f) return true;
-    // Planar water/height clip shaders set oD0.w = step(...) to clip via alpha test.
-    const uint32_t vs_id = active_shader_pair_ >> 16;
-    if (current_depth_.write_enabled && vs_id >= 100u && is_planar_clip_vs(vs_id - 100u)) {
-        return false;
-    }
     // With depth-write disabled and zero-preserving alpha blend, near-zero alpha fragments leave color and depth untouched.
     if (afunc == 5 && aref <= 0.07f && !current_depth_.write_enabled && current_blend_.enabled &&
         current_blend_.src_factor == 5u &&
         (current_blend_.dst_factor == 6u || current_blend_.dst_factor == 2u) &&
         current_blend_.op <= 1u) {
         return true;
+    }
+    // Vertex-alpha clip/fade shaders (projective shadow height clip, water plane clip, distance fade) rely on alpha test.
+    const uint32_t vs_id = active_shader_pair_ >> 16;
+    if (vs_id >= 100u && is_planar_clip_vs(vs_id - 100u)) {
+        return false;
     }
     if ((afunc == 5 || afunc == 7) && aref <= 0.51f &&
         (!current_blend_.enabled || current_depth_.write_enabled)) {
@@ -1768,16 +2019,25 @@ void Deko3dBackend::bind_texture(uint32_t stage, TextureHandle tex) {
     if (stage < bound_tex_.size()) bound_tex_[stage] = tex;
 }
 
-void Deko3dBackend::set_sampler_wrap(uint32_t stage, bool clamp_u, bool clamp_v) {
+void Deko3dBackend::set_sampler_wrap(uint32_t stage, uint8_t addr_u, uint8_t addr_v) {
     if (stage >= bound_samp_.size()) return;
-    bound_samp_[stage] = static_cast<uint8_t>((bound_samp_[stage] & ~0x3u) |
-                                              (clamp_u ? 1u : 0u) | (clamp_v ? 2u : 0u));
+    auto to_bits = [](uint8_t d3d_addr) -> uint8_t {
+        switch (d3d_addr) {
+            case 2u: return 1u; // D3DTADDRESS_MIRROR
+            case 3u: return 2u; // D3DTADDRESS_CLAMP
+            case 4u: return 3u; // D3DTADDRESS_BORDER
+            case 5u: return 2u; // D3DTADDRESS_MIRRORONCE
+            default: return 0u; // D3DTADDRESS_WRAP
+        }
+    };
+    bound_samp_[stage] = static_cast<uint8_t>((bound_samp_[stage] & ~0x0fu) |
+                                              to_bits(addr_u) | (to_bits(addr_v) << 2));
 }
 
 void Deko3dBackend::set_sampler_filter(uint32_t stage, bool point_filter, bool no_mip) {
     if (stage >= bound_samp_.size()) return;
-    bound_samp_[stage] = static_cast<uint8_t>((bound_samp_[stage] & ~0xcu) |
-                                              (point_filter ? 4u : 0u) | (no_mip ? 8u : 0u));
+    bound_samp_[stage] = static_cast<uint8_t>((bound_samp_[stage] & ~0x30u) |
+                                              (point_filter ? 0x10u : 0u) | (no_mip ? 0x20u : 0u));
 }
 
 void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count,
@@ -1964,6 +2224,8 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
         if (self_sampled) {
             ++stat_self_copy_;
             const DkTex& rt = textures_[active_rt_];
+            uint32_t rt_pw = 0, rt_ph = 0;
+            active_tex_dims(rt, rt_pw, rt_ph);
             bool desc_updated = false;
             if (self_copy_desc_slot_ == 0) {
                 if (!free_desc_slots_.empty()) {
@@ -1973,7 +2235,7 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
                     self_copy_desc_slot_ = next_desc_slot_++;
                 }
             }
-            if (self_copy_desc_slot_ != 0 && (self_copy_w_ != rt.width || self_copy_h_ != rt.height || self_copy_size_ == 0)) {
+            if (self_copy_desc_slot_ != 0 && (self_copy_w_ != rt_pw || self_copy_h_ != rt_ph || self_copy_size_ == 0)) {
                 if (self_copy_size_ != 0) {
                     RetiredResource rr{};
                     rr.is_tex = true;
@@ -1985,7 +2247,7 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
                 dk::ImageLayoutMaker{device_}
                     .setFlags(DkImageFlags_Usage2DEngine)
                     .setFormat(DkImageFormat_RGBA8_Unorm)
-                    .setDimensions(rt.width, rt.height)
+                    .setDimensions(rt_pw, rt_ph)
                     .initialize(sc_layout);
                 const uint32_t sc_align = std::max<uint32_t>(static_cast<uint32_t>(sc_layout.getAlignment()), 256u);
                 const uint32_t sc_sz = static_cast<uint32_t>(sc_layout.getSize());
@@ -1998,8 +2260,8 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
                     self_copy_img_.initialize(sc_layout, tex_memblock_, sc_off);
                     self_copy_off_ = sc_off;
                     self_copy_size_ = sc_sz;
-                    self_copy_w_ = rt.width;
-                    self_copy_h_ = rt.height;
+                    self_copy_w_ = rt_pw;
+                    self_copy_h_ = rt_ph;
                     desc_updated = true;
                 } else {
                     self_copy_off_ = self_copy_size_ = self_copy_w_ = self_copy_h_ = 0;
@@ -2016,19 +2278,25 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
                     self_copy_opaque_ = rt.opaque_alpha;
                     desc_updated = true;
                 }
-                DkImageRect rect{0, 0, 0, rt.width, rt.height, 1};
+                DkImageRect rect{0, 0, 0, rt_pw, rt_ph, 1};
                 if (has_custom_vp_) {
-                    const uint32_t sx = current_vp_.x > 4.0f ? static_cast<uint32_t>(current_vp_.x) - 4u : 0u;
-                    const uint32_t sy = current_vp_.y > 4.0f ? static_cast<uint32_t>(current_vp_.y) - 4u : 0u;
-                    const uint32_t ex = std::min(rt.width, static_cast<uint32_t>(std::max(0.0f, current_vp_.x + current_vp_.width)) + 4u);
-                    const uint32_t ey = std::min(rt.height, static_cast<uint32_t>(std::max(0.0f, current_vp_.y + current_vp_.height)) + 4u);
+                    const float sc_x = (rt.width > 0u) ? (static_cast<float>(rt_pw) / static_cast<float>(rt.width)) : 1.0f;
+                    const float sc_y = (rt.height > 0u) ? (static_cast<float>(rt_ph) / static_cast<float>(rt.height)) : 1.0f;
+                    const float vx = current_vp_.x * sc_x;
+                    const float vy = current_vp_.y * sc_y;
+                    const float vw = current_vp_.width * sc_x;
+                    const float vh = current_vp_.height * sc_y;
+                    const uint32_t sx = vx > 4.0f ? static_cast<uint32_t>(vx) - 4u : 0u;
+                    const uint32_t sy = vy > 4.0f ? static_cast<uint32_t>(vy) - 4u : 0u;
+                    const uint32_t ex = std::min(rt_pw, static_cast<uint32_t>(std::max(0.0f, vx + vw)) + 4u);
+                    const uint32_t ey = std::min(rt_ph, static_cast<uint32_t>(std::max(0.0f, vy + vh)) + 4u);
                     if (ex > sx && ey > sy) {
                         rect = DkImageRect{sx, sy, 0, ex - sx, ey - sy, 1};
                     }
                 }
                 cb.tiledCacheOp(DkTiledCacheOp_Flush);
                 cb.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
-                cb.copyImage(dk::ImageView{rt.image}, rect, dk::ImageView{self_copy_img_}, rect);
+                cb.copyImage(dk::ImageView{active_color_image(rt)}, rect, dk::ImageView{self_copy_img_}, rect);
                 cb.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache |
                                            (desc_updated ? DkInvalidateFlags_Descriptors : 0u));
                 self_copy_slot = self_copy_desc_slot_;
@@ -2037,7 +2305,7 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
     }
 
     std::array<DkResHandle, 4> tex_handles{};
-    const uint8_t ui_mip_mask = (layout == VertexLayout::UiSimple) ? 0x8u : 0x0u;
+    const uint8_t ui_mip_mask = (layout == VertexLayout::UiSimple) ? 0x20u : 0x0u;
     for (uint32_t s = 0; s < 4u; ++s) {
         uint32_t slot = 0;
         const uint32_t th = bound_tex_[s];

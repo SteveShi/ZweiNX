@@ -16,7 +16,7 @@ public:
     static constexpr uint32_t kNumFramebuffers = 3;
     static constexpr uint32_t kMaxInFlight = 2;
     static constexpr uint32_t kMaxTextures = 2048;
-    static constexpr uint32_t kMaxSamplers = 16;
+    static constexpr uint32_t kMaxSamplers = 64;
 
     Deko3dBackend() = default;
     ~Deko3dBackend() override;
@@ -48,12 +48,13 @@ public:
     void set_depth_state(const DepthState& state) override;
     void set_cull_mode(uint8_t d3d_cull_mode, bool flip_winding = false) override;
     void bind_texture(uint32_t stage, TextureHandle tex) override;
-    void set_sampler_wrap(uint32_t stage, bool clamp_u, bool clamp_v) override;
+    void set_sampler_wrap(uint32_t stage, uint8_t addr_u, uint8_t addr_v) override;
     void set_sampler_filter(uint32_t stage, bool point_filter, bool no_mip) override;
     void draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count,
                       uint32_t start_index = 0, int32_t base_vertex = 0,
                       VertexLayout layout = VertexLayout::UiSimple, bool index_32bit = false) override;
     void add_d3d9_cpu_ns(uint64_t ns) override { stat_d3d9_ns_ += ns; }
+    void set_output_resolution(uint32_t out_w, uint32_t out_h);
 
     bool default_shaders_loaded() const { return default_shaders_loaded_; }
     uint32_t tex_pool_used_bytes() const { return tex_pool_.used_bytes; }
@@ -90,12 +91,20 @@ private:
     struct DkTex {
         dk::Image image{};
         dk::Image depth_image{};
+        dk::Image scaled_image{};
+        dk::Image scaled_depth_image{};
         uint32_t color_off = 0;
         uint32_t color_size = 0;
         uint32_t depth_off = 0;
         uint32_t depth_size = 0;
+        uint32_t scaled_color_off = 0;
+        uint32_t scaled_color_size = 0;
+        uint32_t scaled_depth_off = 0;
+        uint32_t scaled_depth_size = 0;
         uint32_t width = 0;
         uint32_t height = 0;
+        uint32_t scaled_w = 0;
+        uint32_t scaled_h = 0;
         uint32_t desc_slot = 0;
         uint32_t mip_levels = 1;
         TextureFormat fmt = TextureFormat::RGBA8;
@@ -103,6 +112,8 @@ private:
         bool render_target = false;
         bool has_depth = false;
         bool is_depth_only = false;
+        bool has_scaled = false;
+        bool has_scaled_depth = false;
         bool opaque_alpha = false;
         bool all_pixels_opaque = false;
     };
@@ -138,6 +149,10 @@ private:
     void apply_active_viewport_scissor();
     void bind_active_render_target();
     void flush_render_target();
+    void apply_pending_output_resolution();
+    void active_tex_dims(const DkTex& t, uint32_t& pw, uint32_t& ph) const;
+    const dk::Image& active_color_image(const DkTex& t) const;
+    const dk::Image& active_depth_image(const DkTex& t) const;
     bool is_opaque_draw() const;
     bool can_disable_opaque_blend(BufferHandle vb) const;
     void sync_bound_shaders();
@@ -154,6 +169,11 @@ private:
     uint32_t upload_staging_cursor_ = 0;
     uint32_t width_ = 1280;
     uint32_t height_ = 720;
+    uint32_t out_width_ = 1280;
+    uint32_t out_height_ = 720;
+    uint32_t pending_out_w_ = 0;
+    uint32_t pending_out_h_ = 0;
+    bool use_scaled_rt_ = false;
     uint32_t frame_slot_ = 0;
     TextureHandle active_rt_ = 0;
     TextureHandle active_ds_ = 0;

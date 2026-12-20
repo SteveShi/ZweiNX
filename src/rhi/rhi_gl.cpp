@@ -594,27 +594,37 @@ void GlBackend::set_cull_mode(uint8_t d3d_cull_mode, bool flip_winding) {
     }
 }
 
+static GLint map_d3d_wrap_gl(uint8_t addr) {
+    switch (addr) {
+        case 2u: return GL_MIRRORED_REPEAT;
+        case 3u: return GL_CLAMP_TO_EDGE;
+        case 4u: return GL_CLAMP_TO_BORDER;
+        case 5u: return GL_CLAMP_TO_EDGE;
+        default: return GL_REPEAT;
+    }
+}
+
 void GlBackend::bind_texture(uint32_t stage, TextureHandle tex) {
     if (stage < bound_tex_.size()) bound_tex_[stage] = tex;
     glActiveTexture(GL_TEXTURE0 + stage);
     auto it = textures_.find(tex);
     glBindTexture(GL_TEXTURE_2D, it != textures_.end() ? it->second.gl_id : white_tex_);
-    if (stage < clamp_u_.size()) {
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, clamp_u_[stage] ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, clamp_v_[stage] ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    if (stage < wrap_u_.size()) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, map_d3d_wrap_gl(wrap_u_[stage]));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, map_d3d_wrap_gl(wrap_v_[stage]));
         const GLint flt = point_filter_[stage] ? GL_NEAREST : GL_LINEAR;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, flt);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, flt);
     }
 }
 
-void GlBackend::set_sampler_wrap(uint32_t stage, bool clamp_u, bool clamp_v) {
-    if (stage >= clamp_u_.size()) return;
-    clamp_u_[stage] = clamp_u;
-    clamp_v_[stage] = clamp_v;
+void GlBackend::set_sampler_wrap(uint32_t stage, uint8_t addr_u, uint8_t addr_v) {
+    if (stage >= wrap_u_.size()) return;
+    wrap_u_[stage] = addr_u;
+    wrap_v_[stage] = addr_v;
     glActiveTexture(GL_TEXTURE0 + stage);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, clamp_u ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, clamp_v ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, map_d3d_wrap_gl(addr_u));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, map_d3d_wrap_gl(addr_v));
 }
 
 void GlBackend::set_sampler_filter(uint32_t stage, bool point_filter, bool /*no_mip*/) {
@@ -740,8 +750,8 @@ void GlBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32_t s
                     if ((self_sample_mask & (1u << s)) == 0) continue;
                     glActiveTexture(GL_TEXTURE0 + s);
                     glBindTexture(GL_TEXTURE_2D, self_copy_tex_);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, clamp_u_[s] ? GL_CLAMP_TO_EDGE : GL_REPEAT);
-                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, clamp_v_[s] ? GL_CLAMP_TO_EDGE : GL_REPEAT);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, map_d3d_wrap_gl(wrap_u_[s]));
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, map_d3d_wrap_gl(wrap_v_[s]));
                 }
             } else {
                 self_sample_mask = 0;

@@ -31,6 +31,20 @@ public:
     bool is_com_stub(uint32_t va) const { return va >= kComStubBase && va < kComStubEnd; }
     bool dispatch_com_stub(runtime::GuestCtx& ctx, uint32_t stub_va);
 
+    void set_render_state_fast(uint32_t state, uint32_t val);
+    uint32_t get_render_state_fast(uint32_t state) const {
+        return (state < render_states_.size()) ? render_states_[state] : 0u;
+    }
+    void set_tss_fast(uint32_t stage, uint32_t type, uint32_t val);
+    void set_sampler_fast(uint32_t samp, uint32_t type, uint32_t val);
+    void set_texture_fast(uint32_t stage, uint32_t tex_va);
+    void set_vs_const_f_fast(uint32_t start, const float* data, uint32_t count);
+    void set_vs_const_f_va_fast(uint32_t start, uint32_t data_va, uint32_t count);
+    void set_indices_fast(uint32_t ib_va);
+    void set_vs_fast(uint32_t vs_va);
+    void set_stream_source_fast(uint32_t stream, uint32_t vb_va, uint32_t offset, uint32_t stride);
+    void draw_indexed_fast(uint32_t ptype, int32_t base_vertex, uint32_t start_index, uint32_t prim_count);
+
     uint32_t present_count() const { return present_count_; }
     uint32_t draw_call_count() const { return draw_call_count_; }
     uint32_t created_textures() const { return created_textures_; }
@@ -75,6 +89,7 @@ private:
         bool has_readback_data = false;
         bool is_depth_surface = false;
         bool is_sysmem = false;
+        bool lock_buf_readonly = false;
         std::vector<uint8_t> rgba_cache;
         std::vector<uint8_t> dxt_cache;
     };

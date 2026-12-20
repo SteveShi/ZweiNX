@@ -81,7 +81,7 @@ container run --rm \
     nacptool --create \
       "Zwei: The Ilvard Insurrection" \
       "Nihon Falcom / ZweiNX" \
-      "0.1.0" \
+      "1.0" \
       /work/build-nx/nsp_work/control/control.nacp \
       --titleid=01005a5745492000
 

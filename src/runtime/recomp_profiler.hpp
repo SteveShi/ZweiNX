@@ -119,7 +119,7 @@ inline void on_frame_end(uint32_t frame_num, uint32_t draws_per_f, bool print_re
 
     if (print_report) {
         if (g_sampled_frames > 0 && draws_per_f >= 100u) {
-            uint32_t order[kMaxSlots];
+            static uint32_t order[kMaxSlots];
             uint32_t n = 0;
             for (uint32_t i = 0; i < kMaxSlots; ++i) {
                 if (g_slots[i].calls > 0) order[n++] = i;

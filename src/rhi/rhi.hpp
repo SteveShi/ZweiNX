@@ -92,8 +92,8 @@ public:
         (void)d3d_cull_mode; (void)flip_winding;
     }
     virtual void bind_texture(uint32_t stage, TextureHandle tex) = 0;
-    virtual void set_sampler_wrap(uint32_t stage, bool clamp_u, bool clamp_v) {
-        (void)stage; (void)clamp_u; (void)clamp_v;
+    virtual void set_sampler_wrap(uint32_t stage, uint8_t addr_u, uint8_t addr_v) {
+        (void)stage; (void)addr_u; (void)addr_v;
     }
     virtual void set_sampler_filter(uint32_t stage, bool point_filter, bool no_mip) {
         (void)stage; (void)point_filter; (void)no_mip;

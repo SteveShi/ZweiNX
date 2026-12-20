@@ -1098,12 +1098,14 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
         }
         case 26: { // CreateVertexBuffer
             const uint32_t len = std::max(arg_u32(arena_, ctx, 1), 16u);
+            const uint32_t pool = arg_u32(arena_, ctx, 4);
             const uint32_t out_va = arg_u32(arena_, ctx, 5);
             const uint32_t vb_va = alloc_com_object(ComKind::IDirect3DVertexBuffer9, 16);
             ComObject& bobj = *lookup_obj(vb_va);
             bobj.byte_size = len;
+            bobj.is_sysmem = (pool == 2u);
             bobj.staging_va = arena_.guest_heap_alloc(len, 16);
-            if (rhi_) bobj.rhi_handle = rhi_->create_buffer(len, false, false);
+            if (rhi_ && !bobj.is_sysmem) bobj.rhi_handle = rhi_->create_buffer(len, false, false);
             if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, vb_va);
             stdcall_ret(arena_, ctx, 7, 0);
             return;
@@ -1111,13 +1113,15 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
         case 27: { // CreateIndexBuffer
             const uint32_t len = std::max(arg_u32(arena_, ctx, 1), 16u);
             const uint32_t fmt = arg_u32(arena_, ctx, 3);
+            const uint32_t pool = arg_u32(arena_, ctx, 4);
             const uint32_t out_va = arg_u32(arena_, ctx, 5);
             const uint32_t ib_va = alloc_com_object(ComKind::IDirect3DIndexBuffer9, 16);
             ComObject& bobj = *lookup_obj(ib_va);
             bobj.d3d_fmt = fmt;
             bobj.byte_size = len;
+            bobj.is_sysmem = (pool == 2u);
             bobj.staging_va = arena_.guest_heap_alloc(len, 16);
-            if (rhi_) bobj.rhi_handle = rhi_->create_buffer(len, false, true);
+            if (rhi_ && !bobj.is_sysmem) bobj.rhi_handle = rhi_->create_buffer(len, false, true);
             if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, ib_va);
             stdcall_ret(arena_, ctx, 7, 0);
             return;
@@ -1546,7 +1550,8 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
                     sampler_states_[samp][type] = val;
                     if (rhi_) {
                         if (type == 1u || type == 2u) { // D3DSAMP_ADDRESSU / D3DSAMP_ADDRESSV
-                            rhi_->set_sampler_wrap(samp, sampler_states_[samp][1u] == 3u, sampler_states_[samp][2u] == 3u);
+                            rhi_->set_sampler_wrap(samp, static_cast<uint8_t>(sampler_states_[samp][1u]),
+                                                   static_cast<uint8_t>(sampler_states_[samp][2u]));
                         } else if (type == 5u || type == 6u || type == 7u) { // MAG / MIN / MIPFILTER
                             const uint32_t mag = sampler_states_[samp][5u];
                             const uint32_t minf = sampler_states_[samp][6u];
@@ -1941,6 +1946,12 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             const uint32_t vb_va = arg_u32(arena_, ctx, 2);
             const uint32_t stride = arg_u32(arena_, ctx, 4);
             ComObject* o = lookup_obj(vb_va);
+            if (o && o->is_sysmem && o->rhi_handle == 0 && rhi_ && o->byte_size > 0 &&
+                arena_.in_bounds(o->staging_va, o->byte_size)) {
+                o->is_sysmem = false;
+                o->rhi_handle = rhi_->create_buffer(o->byte_size, false, false);
+                rhi_->update_buffer(o->rhi_handle, 0, arena_.ptr(o->staging_va), o->byte_size);
+            }
             bound_vb_ = o ? o->rhi_handle : 0;
             bound_vb_stride_ = stride;
             stdcall_ret(arena_, ctx, 5, 0);
@@ -1949,6 +1960,12 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
         case 104: { // SetIndices
             const uint32_t ib_va = arg_u32(arena_, ctx, 1);
             ComObject* o = lookup_obj(ib_va);
+            if (o && o->is_sysmem && o->rhi_handle == 0 && rhi_ && o->byte_size > 0 &&
+                arena_.in_bounds(o->staging_va, o->byte_size)) {
+                o->is_sysmem = false;
+                o->rhi_handle = rhi_->create_buffer(o->byte_size, false, true);
+                rhi_->update_buffer(o->rhi_handle, 0, arena_.ptr(o->staging_va), o->byte_size);
+            }
             bound_ib_ = o ? o->rhi_handle : 0;
             bound_ib_32bit_ = (o && o->d3d_fmt == 102u);
             stdcall_ret(arena_, ctx, 2, 0);
@@ -2099,9 +2116,11 @@ void D3D9Hle::handle_buffer(runtime::GuestCtx& ctx, ComObject& obj, uint32_t slo
             const uint32_t offset = std::min(arg_u32(arena_, ctx, 1), obj.byte_size);
             const uint32_t sz_req = arg_u32(arena_, ctx, 2);
             const uint32_t ppb_va = arg_u32(arena_, ctx, 3);
+            const uint32_t lock_flags = arg_u32(arena_, ctx, 4);
             obj.lock_buf_off = offset;
             obj.lock_buf_size = (sz_req == 0 || offset + sz_req > obj.byte_size)
                                     ? (obj.byte_size - offset) : sz_req;
+            obj.lock_buf_readonly = (lock_flags & 0x10u) != 0u; // D3DLOCK_READONLY
             if (arena_.in_bounds(ppb_va, 4)) runtime::mem_w32(mem, ppb_va, obj.staging_va + offset);
             stdcall_ret(arena_, ctx, 5, 0);
             return;
@@ -2110,11 +2129,13 @@ void D3D9Hle::handle_buffer(runtime::GuestCtx& ctx, ComObject& obj, uint32_t slo
             const uint32_t off = std::min(obj.lock_buf_off, obj.byte_size);
             const uint32_t sz = (obj.lock_buf_size > 0 && off + obj.lock_buf_size <= obj.byte_size)
                                     ? obj.lock_buf_size : (obj.byte_size - off);
-            if (rhi_ && obj.rhi_handle && sz > 0 && arena_.in_bounds(obj.staging_va + off, sz)) {
+            if (!obj.lock_buf_readonly && rhi_ && obj.rhi_handle && sz > 0 &&
+                arena_.in_bounds(obj.staging_va + off, sz)) {
                 rhi_->update_buffer(obj.rhi_handle, off, arena_.ptr(obj.staging_va + off), sz);
             }
             obj.lock_buf_off = 0;
             obj.lock_buf_size = 0;
+            obj.lock_buf_readonly = false;
             stdcall_ret(arena_, ctx, 1, 0);
             return;
         }
@@ -2131,6 +2152,147 @@ void D3D9Hle::handle_d3dx_buffer(runtime::GuestCtx& ctx, ComObject& obj, uint32_
         case 4: stdcall_ret(arena_, ctx, 1, obj.byte_size); return;
         default: stdcall_ret(arena_, ctx, d3d9_com_arg_count(static_cast<uint8_t>(ComKind::ID3DXBuffer), slot), 0); return;
     }
+}
+
+void D3D9Hle::set_render_state_fast(uint32_t state, uint32_t val) {
+    if (state < render_states_.size()) {
+        if (render_states_[state] == val) return;
+        render_states_[state] = val;
+    }
+    if (state == 7) depth_.test_enabled = (val != 0);
+    else if (state == 14) depth_.write_enabled = (val != 0);
+    else if (state == 23) depth_.compare_func = static_cast<uint8_t>(val);
+    else if (state == 15) alpha_test_enabled_ = (val != 0);
+    else if (state == 22) cull_mode_ = static_cast<uint8_t>(val);
+    else if (state == 24) alpha_ref_ = (val & 0xffu);
+    else if (state == 25) alpha_func_ = (val >= 1u && val <= 8u) ? val : 8u;
+    else if (state == 27) blend_.enabled = (val != 0);
+    else if (state == 19) blend_.src_factor = static_cast<uint8_t>(val);
+    else if (state == 20) blend_.dst_factor = static_cast<uint8_t>(val);
+    else if (state == 171) blend_.op = static_cast<uint8_t>(val);
+    if (rhi_) {
+        if (state == 7 || state == 14 || state == 23) rhi_->set_depth_state(depth_);
+        else if (state == 27 || state == 19 || state == 20 || state == 171) rhi_->set_blend_state(blend_);
+        else if (state == 15 || state == 24 || state == 25 || state == 28 || state == 29 || state == 34 || state == 60) {
+            ff_ps_dirty_ = true;
+        }
+    }
+}
+
+void D3D9Hle::set_tss_fast(uint32_t stage, uint32_t type, uint32_t val) {
+    if (stage < tss_.size() && type < tss_[stage].size()) {
+        if (tss_[stage][type] != val) {
+            tss_[stage][type] = val;
+            if ((stage == 0 || stage == 1) && type >= 1u && type <= 6u) {
+                ff_ps_dirty_ = true;
+            }
+        }
+    }
+}
+
+void D3D9Hle::set_sampler_fast(uint32_t samp, uint32_t type, uint32_t val) {
+    if (samp < sampler_states_.size() && type < sampler_states_[samp].size()) {
+        if (sampler_states_[samp][type] != val) {
+            sampler_states_[samp][type] = val;
+            if (rhi_) {
+                if (type == 1u || type == 2u) {
+                    rhi_->set_sampler_wrap(samp, static_cast<uint8_t>(sampler_states_[samp][1u]),
+                                           static_cast<uint8_t>(sampler_states_[samp][2u]));
+                } else if (type == 5u || type == 6u || type == 7u) {
+                    const uint32_t mag = sampler_states_[samp][5u];
+                    const uint32_t minf = sampler_states_[samp][6u];
+                    const uint32_t mipf = sampler_states_[samp][7u];
+                    rhi_->set_sampler_filter(samp, (mag == 1u || minf == 1u), (mipf == 0u));
+                }
+            }
+        }
+    }
+}
+
+void D3D9Hle::set_texture_fast(uint32_t stage, uint32_t tex_va) {
+    if (stage < bound_tex_va_.size() && bound_tex_va_[stage] == tex_va) return;
+    const uint32_t prev = (stage < bound_tex_va_.size()) ? bound_tex_va_[stage] : 0u;
+    if (stage < bound_tex_va_.size()) bound_tex_va_[stage] = tex_va;
+    ComObject* o = (tex_va != 0) ? lookup_obj(tex_va) : nullptr;
+    if (rhi_) {
+        rhi_->bind_texture(stage, o ? o->rhi_handle : 0);
+        if ((stage == 0 || stage == 1) && ((prev == 0u) != (tex_va == 0u))) {
+            ff_ps_dirty_ = true;
+        }
+    }
+}
+
+void D3D9Hle::set_vs_const_f_fast(uint32_t start, const float* data, uint32_t count) {
+    if (rhi_ && start < 96u && count > 0u) {
+        const uint32_t clamped = std::min(count, 96u - start);
+        rhi_->set_vs_constants(start, data, clamped);
+    }
+}
+
+void D3D9Hle::set_vs_const_f_va_fast(uint32_t start, uint32_t data_va, uint32_t count) {
+    if (rhi_ && start < 96u && count > 0u) {
+        const uint32_t clamped = std::min(count, 96u - start);
+        if (arena_.in_bounds(data_va, static_cast<size_t>(clamped) * 16u)) {
+            rhi_->set_vs_constants(start, reinterpret_cast<const float*>(arena_.ptr(data_va)), clamped);
+        }
+    }
+}
+
+void D3D9Hle::set_indices_fast(uint32_t ib_va) {
+    ComObject* o = lookup_obj(ib_va);
+    if (o && o->is_sysmem && o->rhi_handle == 0 && rhi_ && o->byte_size > 0 &&
+        arena_.in_bounds(o->staging_va, o->byte_size)) {
+        o->is_sysmem = false;
+        o->rhi_handle = rhi_->create_buffer(o->byte_size, false, true);
+        rhi_->update_buffer(o->rhi_handle, 0, arena_.ptr(o->staging_va), o->byte_size);
+    }
+    bound_ib_ = o ? o->rhi_handle : 0;
+    bound_ib_32bit_ = (o && o->d3d_fmt == 102u);
+}
+
+void D3D9Hle::set_vs_fast(uint32_t vs_va) {
+    bound_vs_ = vs_va;
+    ComObject* o = (bound_vs_ != 0) ? lookup_obj(bound_vs_) : nullptr;
+    const uint32_t new_id = o ? o->shader_id : 0u;
+    if (new_id != bound_vs_id_) {
+        bound_vs_id_ = new_id;
+        ff_ps_dirty_ = true;
+    }
+}
+
+void D3D9Hle::set_stream_source_fast(uint32_t /*stream*/, uint32_t vb_va, uint32_t /*offset*/, uint32_t stride) {
+    ComObject* o = lookup_obj(vb_va);
+    if (o && o->is_sysmem && o->rhi_handle == 0 && rhi_ && o->byte_size > 0 &&
+        arena_.in_bounds(o->staging_va, o->byte_size)) {
+        o->is_sysmem = false;
+        o->rhi_handle = rhi_->create_buffer(o->byte_size, false, false);
+        rhi_->update_buffer(o->rhi_handle, 0, arena_.ptr(o->staging_va), o->byte_size);
+    }
+    bound_vb_ = o ? o->rhi_handle : 0;
+    bound_vb_stride_ = stride;
+}
+
+void D3D9Hle::draw_indexed_fast(uint32_t ptype, int32_t base_vertex, uint32_t start_index, uint32_t prim_count) {
+    if (rhi_ && bound_vb_ && bound_ib_ && prim_count > 0) {
+        if (ff_ps_dirty_) sync_ff_ps_constants();
+        const bool flip_rtt_y = rendering_to_texture_ && rhi_->needs_rtt_y_flip();
+        const int8_t yflip_key = flip_rtt_y ? 1 : 0;
+        if (last_vs_yflip_ != yflip_key) {
+            const float yflip[4] = {flip_rtt_y ? -1.0f : 1.0f, 0.0f, 0.0f, 0.0f};
+            rhi_->set_vs_constants(96, yflip, 1);
+            last_vs_yflip_ = yflip_key;
+        }
+        rhi_->set_cull_mode(cull_mode_, flip_rtt_y);
+        rhi_->bind_shaders(rhi_->load_shader_pair(bound_vs_id_, bound_ps_id_));
+        rhi::PrimitiveTopology topo = rhi::PrimitiveTopology::TriangleList;
+        if (ptype == 5) topo = rhi::PrimitiveTopology::TriangleStrip;
+        else if (ptype == 6) topo = rhi::PrimitiveTopology::TriangleFan;
+        else if (ptype == 2) topo = rhi::PrimitiveTopology::LineList;
+        const uint32_t icnt = prim_to_vert_count(ptype, prim_count);
+        const rhi::VertexLayout layout = (bound_vs_id_ >= 100u) ? rhi::VertexLayout::Mesh7Vec4 : rhi::VertexLayout::UiSimple;
+        rhi_->draw_indexed(topo, bound_vb_, bound_vb_stride_, bound_ib_, icnt, start_index, base_vertex, layout, bound_ib_32bit_);
+    }
+    ++draw_call_count_;
 }
 
 } // namespace zweinx::hle

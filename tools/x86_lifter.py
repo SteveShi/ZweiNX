@@ -1663,20 +1663,160 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
         else:
             flags_live = True
 
-    out_lines = [sig, f"    ZWEINX_PROF_SCOPE({fn_id}u, 0x{fn_va:08x}u);"]
+    has_tail_call = (fn_va in (0x0052807d, 0x00528130, 0x0052c2ce)) or any(
+        ("(ctx, mem, hle); return;" in ln) for _, _, il in per_insn for ln in il
+    )
+    direct_replace_fns = {
+        0x00465ac0: "    (void)hle;\n    fast_sub_00465ac0_dispatch(ctx, mem);",
+        0x004a70dc: "    fast_sub_004a70dc(ctx, mem, hle);",
+        0x004a8a6c: "    fast_sub_004a8a6c(ctx, mem, hle);",
+        0x004a8adc: "    fast_sub_004a8adc(ctx, mem, hle);",
+        0x004a8b40: "    fast_sub_004a8b40(ctx, mem, hle);",
+        0x004a8b78: "    fast_sub_004a8b78(ctx, mem, hle);",
+        0x004aa160: "    fast_sub_004aa160_dispatch(ctx, mem, hle, &sub_004a8c2c, &sub_00402410);",
+    }
+    if fn_va in direct_replace_fns:
+        return (
+            f"{sig}\n    ZWEINX_PROF_SCOPE({fn_id}u, 0x{fn_va:08x}u);\n"
+            f"{direct_replace_fns[fn_va]}\n}}\n",
+            lifted,
+            total,
+        )
+    if fn_va == 0x0045a600:
+        out_lines = [sig.replace("void sub_0045a600(", "static void sub_0045a600_leaf(")]
+    elif fn_va == 0x00465b10:
+        out_lines = [sig.replace("void sub_00465b10(", "static void sub_00465b10_leaf(")]
+    elif fn_va == 0x00456bb0:
+        out_lines = [
+            sig,
+            f"    ZWEINX_PROF_SCOPE({fn_id}u, 0x{fn_va:08x}u);",
+            "    fast_sub_00456bb0_dispatch(ctx, mem, hle, &sub_00493e00, &sub_004aa160);",
+            "    return;",
+            "}",
+            "",
+            sig.replace("void sub_00456bb0(", "[[maybe_unused]] static void sub_00456bb0_orig_unused("),
+        ]
+    else:
+        out_lines = [sig] if has_tail_call else [sig, f"    ZWEINX_PROF_SCOPE({fn_id}u, 0x{fn_va:08x}u);"]
+    hook_labels = {
+        0x0040f790: (0x0040fcd6, 0x0040fe19),
+        0x00457960: (0x0045a0dc, 0x00458eee, 0x00458a09, 0x0045a0d1, 0x00459baa),
+        0x00494d2c: (0x004a3d41, 0x004a4326, 0x004a4340, 0x004a4443, 0x004a5256, 0x004a5359, 0x004a6149),
+        0x0055b1b0: (0x0055b1c3, 0x0055b22b),
+    }
+    ref_labels.update(hook_labels.get(fn_va, ()))
     if entry_jump is not None:
         out_lines.append(entry_jump)
     for i, (va_i, mnem_i, ilines_i) in enumerate(per_insn):
+        prev3_va = per_insn[i - 3][0] if i >= 3 else None
+        prev5_va = per_insn[i - 5][0] if i >= 5 else None
+        if fn_va == 0x00457960 and prev3_va == 0x00458404:
+            out_lines.append("L_fast_457960_hit_interior:;")
+        elif fn_va == 0x00457960 and prev3_va == 0x004595a5:
+            out_lines.append("L_fast_457960_nosph_hit_interior:;")
+        elif fn_va == 0x0055b1b0 and prev5_va in (0x0055b1c7, 0x0055b22f):
+            skip_label = 0x0055b1c3 if prev5_va == 0x0055b1c7 else 0x0055b22b
+            out_lines.append(
+                "    { const uint16_t sid = mem_r16(mem, uint32_t(ctx->esi + 0x4)); "
+                f"if (!(sid > 0x3e8u || (sid >= 0x2acu && sid <= 0x2b0u))) goto L_{skip_label:08x}; }}"
+            )
         if va_i in ref_labels:
             out_lines.append(f"L_{va_i:08x}:;")
-        if fn_va == 0x00457960 and va_i == 0x00457ee0:
-            out_lines.append("    if (fast_sub_00457960_skip_spheres(ctx, mem)) goto L_00458eee;")
-        if not flags_needed[i] and ilines_i and (mnem_i in FULL_FLAG_KILL_MNEMS or mnem_i in PARTIAL_FLAG_WRITE_MNEMS):
+        if fn_va == 0x00457960 and va_i == 0x00457e2c:
+            out_lines.append("    if (fast_sub_00457960_skip_submeshes(ctx, mem)) goto L_0045a0dc;")
+        elif fn_va == 0x00457960 and va_i == 0x00457ee0:
+            out_lines.extend([
+                "    switch (fast_sub_00457960_advance_to_hit(ctx, mem)) {",
+                "        case 0: goto L_00458eee;",
+                "        case 1: goto L_fast_457960_hit_interior;",
+                "        case 2: goto L_00458a09;",
+                "        default: break;",
+                "    }",
+            ])
+        elif fn_va == 0x00457960 and va_i == 0x00458f23:
+            out_lines.extend([
+                "    switch (fast_sub_00457960_nosph_advance_to_hit(ctx, mem)) {",
+                "        case 0: goto L_0045a0d1;",
+                "        case 1: goto L_fast_457960_nosph_hit_interior;",
+                "        case 2: goto L_00459baa;",
+                "        default: break;",
+                "    }",
+            ])
+        elif fn_va == 0x0040f790 and va_i == 0x0040fb59:
+            out_lines.append("    if (fast_sub_0040f790_find_next_entity(ctx, mem)) goto L_0040fcd6;")
+            out_lines.append("    goto L_0040fe19;")
+        elif fn_va == 0x0045a600 and va_i == 0x0045b313:
+            out_lines.extend([
+                "    ctx->eax = 0xfffffffdu;",
+                "    ctx->edi = uint32_t(mem_r32(mem, uint32_t(ctx->ebp - 0x2e0)));",
+                "    ctx->esi = uint32_t(mem_r32(mem, uint32_t(ctx->ebp - 0x2dc)));",
+                "    ctx->ecx = uint32_t(mem_r32(mem, uint32_t(ctx->ebp - 0xc)));",
+                "    mem_w32(mem, ctx->fs_base + (uint32_t(0x0)), uint32_t(ctx->ecx));",
+                "    ctx->esp = ctx->ebp; ctx->ebp = pop32(ctx, mem);",
+                "    ctx->esp = uint32_t(ctx->ebx);",
+                "    ctx->ebx = uint32_t(pop32(ctx, mem));",
+                "    (void)pop32(ctx, mem); ctx->esp += 56u; return;",
+            ])
+        elif fn_va == 0x0045c890 and va_i == 0x0045cd11:
+            out_lines.append("    if (fast_sub_0045c890_skip_spheres_neon(ctx, mem)) goto L_0045d5a0;")
+        elif fn_va == 0x0044c3d0 and va_i == 0x0044c7f8:
+            out_lines.append("    if (fast_sub_0044c3d0_skip_spheres_neon(ctx, mem)) goto L_0044d006;")
+        elif fn_va == 0x00453d40 and va_i == 0x004540df:
+            out_lines.append("    if (fast_sub_00453d40_skip_spheres(ctx, mem)) goto L_004545b4;")
+        elif fn_va == 0x00454880 and va_i == 0x00454bc4:
+            out_lines.append("    if (fast_sub_00454880_skip_spheres(ctx, mem)) goto L_00455099;")
+        elif fn_va == 0x00494d2c and va_i == 0x004a3d41:
+            out_lines.append("    if (fast_sub_00494d2c_cull_submeshes(ctx, mem) == 0) goto L_004a6149;")
+            out_lines.append("    goto L_004a4326;")
+        elif fn_va == 0x00494d2c and va_i == 0x004a4340:
+            out_lines.append(
+                "    fast_upload_8_bones_direct(mem, hle, mem_r32(mem, uint32_t(ctx->ebp - 0x39f4)), "
+                "int32_t(mem_r32(mem, uint32_t(ctx->ebp - 0x39ec))), mem_r32(mem, uint32_t(ctx->ebx + 0x8)));"
+            )
+            out_lines.append("    goto L_004a4443;")
+        elif fn_va == 0x00494d2c and va_i == 0x004a5256:
+            out_lines.append(
+                "    fast_upload_8_bones_direct(mem, hle, mem_r32(mem, uint32_t(ctx->ebp - 0x39f4)), "
+                "int32_t(mem_r32(mem, uint32_t(ctx->ebp - 0x39ec))), mem_r32(mem, uint32_t(ctx->ebx + 0x8)));"
+            )
+            out_lines.append("    goto L_004a5359;")
+        if fn_va == 0x00465b10 and ilines_i and "call_recomp(&sub_005620c0" in ilines_i[0]:
+            out_lines.append("    ctx->esp = uint32_t(ctx->esp - ctx->eax);")
+            out_lines.extend(ilines_i[1:])
+        elif fn_va == 0x00494d2c and ilines_i and "hle->dispatch_indirect(*ctx, ct);" in ilines_i[0]:
+            ln0 = ilines_i[0]
+            if "+ 0x178)" in ln0:
+                out_lines.append("    fast_d3d9_com_set_vs_const_f(ctx, mem, hle);")
+                out_lines.extend(ilines_i[1:])
+            elif "+ 0xe8)" in ln0:
+                out_lines.append("    fast_d3d9_com_get_rs(ctx, mem, hle);")
+                out_lines.extend(ilines_i[1:])
+            elif "+ 0xe4)" in ln0:
+                out_lines.append("    fast_d3d9_com_set_rs(ctx, mem, hle);")
+                out_lines.extend(ilines_i[1:])
+            elif "+ 0x148)" in ln0:
+                out_lines.append("    fast_d3d9_com_draw_indexed(ctx, mem, hle);")
+                out_lines.extend(ilines_i[1:])
+            else:
+                out_lines.extend(ilines_i)
+        elif not flags_needed[i] and ilines_i and (mnem_i in FULL_FLAG_KILL_MNEMS or mnem_i in PARTIAL_FLAG_WRITE_MNEMS):
             out_lines.append(_strip_dead_flags(mnem_i, ilines_i[0]))
             out_lines.extend(ilines_i[1:])
         else:
             out_lines.extend(ilines_i)
     out_lines.append("}")
+    if fn_va == 0x0045a600:
+        out_lines.append("")
+        out_lines.append(sig)
+        out_lines.append(f"    ZWEINX_PROF_SCOPE({fn_id}u, 0x{fn_va:08x}u);")
+        out_lines.append("    fast_sub_0045a600_dispatch(ctx, mem, hle, &sub_0045a600_leaf);")
+        out_lines.append("}")
+    elif fn_va == 0x00465b10:
+        out_lines.append("")
+        out_lines.append(sig)
+        out_lines.append(f"    ZWEINX_PROF_SCOPE({fn_id}u, 0x{fn_va:08x}u);")
+        out_lines.append("    fast_sub_00465b10_dispatch(ctx, mem, hle, &sub_00465b10_leaf);")
+        out_lines.append("}")
     return "\n".join(out_lines) + "\n", lifted, total
 
 
@@ -1707,6 +1847,8 @@ def main():
         "#pragma once",
         '#include "runtime/guest_cpu.hpp"',
         '#include "runtime/recomp_fastmath.hpp"',
+        '#include "runtime/recomp_fast_collision.hpp"',
+        '#include "runtime/recomp_fast_draw.hpp"',
         '#include "runtime/recomp_profiler.hpp"',
         "namespace zweinx::recomp {",
         "using namespace zweinx::runtime;",

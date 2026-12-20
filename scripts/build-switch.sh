@@ -4,10 +4,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="docker.io/devkitpro/devkita64:latest"
 
+DEBUG_FLAG="${ZWEINX_ENABLE_DEBUG:-OFF}"
 PROFILE_FLAG="${ZWEINX_PROFILE_RECOMP:-OFF}"
 
 container run --rm \
   -m 6G -c 4 \
+  -e "ZWEINX_ENABLE_DEBUG=${DEBUG_FLAG}" \
   -e "ZWEINX_PROFILE_RECOMP=${PROFILE_FLAG}" \
   -v "${ROOT_DIR}:/work" \
   -w /work \
@@ -19,11 +21,12 @@ container run --rm \
     cmake -S /work -B /work/build-nx \
       -DCMAKE_TOOLCHAIN_FILE="${DEVKITPRO}/cmake/Switch.cmake" \
       -DNINTENDO_SWITCH=ON \
+      -DZWEINX_ENABLE_DEBUG="${ZWEINX_ENABLE_DEBUG}" \
       -DZWEINX_PROFILE_RECOMP="${ZWEINX_PROFILE_RECOMP}"
     cmake --build /work/build-nx -j 4
 
     mkdir -p /work/build-nx/exefs /work/build-nx/shaders /work/build-nx/nro_romfs/shaders
-    nacptool --create "Zwei: The Ilvard Insurrection" "Nihon Falcom / ZweiNX" "0.1.0" /work/build-nx/control.nacp --titleid=01005a5745492000
+    nacptool --create "Zwei: The Ilvard Insurrection" "Nihon Falcom / ZweiNX" "1.0" /work/build-nx/control.nacp --titleid=01005a5745492000
 
     uam -s vert /work/shaders/default_ui.vert -o /work/build-nx/shaders/default_ui_vsh.dksh
     uam -s frag /work/shaders/default_ui.frag -o /work/build-nx/shaders/default_ui_fsh.dksh

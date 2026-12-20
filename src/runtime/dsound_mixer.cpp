@@ -80,9 +80,16 @@ void DirectSoundMixer::update_gains(Channel& ch) {
     ch.gain_r = r;
 }
 
-void DirectSoundMixer::register_buffer(uint32_t sb_va, const uint8_t* pcm_ptr, uint32_t buf_size,
-                                       uint32_t sample_rate, uint16_t channels, uint16_t bits, bool is_float) {
-    if (!pcm_ptr || buf_size == 0) return;
+void DirectSoundMixer::set_channel_playing(Channel& ch, bool playing) {
+    ch.playing = playing;
+    if (ch.play_slot < kMaxPlaySlots) {
+        slot_playing_[ch.play_slot].store(playing ? 1u : 0u, std::memory_order_relaxed);
+    }
+}
+
+uint32_t DirectSoundMixer::register_buffer(uint32_t sb_va, const uint8_t* pcm_ptr, uint32_t buf_size,
+                                           uint32_t sample_rate, uint16_t channels, uint16_t bits, bool is_float) {
+    if (!pcm_ptr || buf_size == 0) return UINT32_MAX;
     std::lock_guard<std::mutex> lk(mu_);
     Channel ch{};
     ch.sb_va = sb_va;
@@ -95,16 +102,33 @@ void DirectSoundMixer::register_buffer(uint32_t sb_va, const uint8_t* pcm_ptr, u
     ch.is_float = is_float && (ch.bits == 32u);
     update_gains(ch);
     if (Channel* existing = find_channel(sb_va)) {
+        ch.play_slot = existing->play_slot;
         *existing = ch;
-    } else {
-        channels_.push_back(ch);
+        set_channel_playing(*existing, false);
+        return existing->play_slot;
     }
+    if (!free_play_slots_.empty()) {
+        ch.play_slot = free_play_slots_.back();
+        free_play_slots_.pop_back();
+    } else if (next_play_slot_ < kMaxPlaySlots) {
+        ch.play_slot = next_play_slot_++;
+    }
+    if (ch.play_slot < kMaxPlaySlots) {
+        slot_playing_[ch.play_slot].store(0u, std::memory_order_relaxed);
+    }
+    channels_.push_back(ch);
+    return ch.play_slot;
 }
 
 void DirectSoundMixer::unregister_buffer(uint32_t sb_va) {
     std::lock_guard<std::mutex> lk(mu_);
     for (size_t i = 0; i < channels_.size(); ++i) {
         if (channels_[i].sb_va == sb_va) {
+            const uint32_t slot = channels_[i].play_slot;
+            if (slot < kMaxPlaySlots) {
+                slot_playing_[slot].store(0u, std::memory_order_relaxed);
+                free_play_slots_.push_back(slot);
+            }
             channels_[i] = channels_.back();
             channels_.pop_back();
             return;
@@ -132,14 +156,14 @@ void DirectSoundMixer::play(uint32_t sb_va, bool looping) {
     Channel* ch = find_channel(sb_va);
     if (!ch) return;
     ch->looping = looping;
-    ch->playing = true;
+    set_channel_playing(*ch, true);
 }
 
 void DirectSoundMixer::stop(uint32_t sb_va) {
     std::lock_guard<std::mutex> lk(mu_);
     Channel* ch = find_channel(sb_va);
     if (!ch) return;
-    ch->playing = false;
+    set_channel_playing(*ch, false);
 }
 
 void DirectSoundMixer::set_position(uint32_t sb_va, uint32_t byte_pos) {
@@ -270,7 +294,7 @@ void DirectSoundMixer::mix_interleaved_s16(int16_t* out_lr, uint32_t out_frames,
                             pos_fp %= total_fp;
                         } else {
                             pos_fp = 0;
-                            ch.playing = false;
+                            set_channel_playing(ch, false);
                             break;
                         }
                     }
@@ -294,7 +318,7 @@ void DirectSoundMixer::mix_interleaved_s16(int16_t* out_lr, uint32_t out_frames,
                             pos_fp %= total_fp;
                         } else {
                             pos_fp = 0;
-                            ch.playing = false;
+                            set_channel_playing(ch, false);
                             break;
                         }
                     }
@@ -325,7 +349,7 @@ void DirectSoundMixer::mix_interleaved_s16(int16_t* out_lr, uint32_t out_frames,
                             pos_fp %= total_fp;
                         } else {
                             pos_fp = 0;
-                            ch.playing = false;
+                            set_channel_playing(ch, false);
                             break;
                         }
                     }

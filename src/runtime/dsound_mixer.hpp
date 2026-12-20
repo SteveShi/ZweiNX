@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -11,9 +12,9 @@ class DirectSoundMixer {
 public:
     DirectSoundMixer();
 
-    void register_buffer(uint32_t sb_va, const uint8_t* pcm_ptr, uint32_t buf_size,
-                         uint32_t sample_rate, uint16_t channels, uint16_t bits,
-                         bool is_float = false);
+    uint32_t register_buffer(uint32_t sb_va, const uint8_t* pcm_ptr, uint32_t buf_size,
+                             uint32_t sample_rate, uint16_t channels, uint16_t bits,
+                             bool is_float = false);
     void unregister_buffer(uint32_t sb_va);
     void set_format(uint32_t sb_va, uint32_t sample_rate, uint16_t channels, uint16_t bits,
                     bool is_float = false);
@@ -27,6 +28,9 @@ public:
     int32_t get_pan(uint32_t sb_va);
     uint32_t get_frequency(uint32_t sb_va);
     bool is_playing(uint32_t sb_va);
+    bool is_playing_slot(uint32_t slot) const {
+        return slot < kMaxPlaySlots && slot_playing_[slot].load(std::memory_order_relaxed) != 0u;
+    }
     void get_positions(uint32_t sb_va, uint32_t& play_bytes_out, uint32_t& write_bytes_out);
 
     void mix_interleaved_s16(int16_t* out_lr, uint32_t out_frames, uint32_t out_sample_rate);
@@ -47,20 +51,26 @@ private:
         uint64_t play_pos_fp = 0; // 32.32 fixed-point frame index
         bool playing = false;
         bool looping = false;
+        uint32_t play_slot = UINT32_MAX;
         int32_t volume_mb = 0;
         int32_t pan_mb = 0;
         float gain_l = 1.0f;
         float gain_r = 1.0f;
     };
 
+    static constexpr uint32_t kMaxPlaySlots = 1024u;
     static constexpr uint32_t kStreamRingFrames = 131072u; // power of two (~2.73s @ 48 kHz)
     static constexpr uint32_t kStreamRingMask = kStreamRingFrames - 1u;
 
     Channel* find_channel(uint32_t sb_va);
     static void update_gains(Channel& ch);
+    void set_channel_playing(Channel& ch, bool playing);
 
     std::mutex mu_;
     std::vector<Channel> channels_;
+    std::array<std::atomic<uint8_t>, kMaxPlaySlots> slot_playing_{};
+    std::vector<uint32_t> free_play_slots_;
+    uint32_t next_play_slot_ = 0;
     std::vector<float> mix_buf_;
 
     // Lock-free SPSC ring buffer for streamed FMV PCM.

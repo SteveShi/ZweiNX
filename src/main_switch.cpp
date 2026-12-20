@@ -3,6 +3,7 @@
 #include "rhi/rhi_deko3d.hpp"
 #include "runtime/guest_arena.hpp"
 #include "runtime/guest_cpu.hpp"
+#include "runtime/recomp_profiler.hpp"
 #include "runtime/vfs.hpp"
 
 #ifdef ZWEINX_HAS_RECOMP
@@ -31,6 +32,7 @@ std::atomic<bool> g_clean_exit{false};
 std::atomic<bool> g_in_abort_hook{false};
 
 void write_boot_log_line(const char* line, bool truncate = false) {
+#ifdef ZWEINX_ENABLE_DEBUG
     ::mkdir("sdmc:/switch", 0755);
     ::mkdir("sdmc:/switch/ZweiNX", 0755);
     std::FILE* fp = std::fopen("sdmc:/switch/ZweiNX/boot.log", truncate ? "w" : "a");
@@ -42,10 +44,15 @@ void write_boot_log_line(const char* line, bool truncate = false) {
     }
     std::printf("%s\n", line);
     std::fflush(stdout);
+#else
+    (void)line;
+    (void)truncate;
+#endif
 }
 
 void trace_stage(uint32_t stage, const char* fmt, ...) {
     g_boot_stage.store(stage, std::memory_order_relaxed);
+#ifdef ZWEINX_ENABLE_DEBUG
     char body[384];
     va_list ap;
     va_start(ap, fmt);
@@ -55,12 +62,16 @@ void trace_stage(uint32_t stage, const char* fmt, ...) {
     char line[448];
     std::snprintf(line, sizeof(line), "[ZweiNX S%02u] %s", stage, body);
     write_boot_log_line(line, stage == 1u);
+#else
+    (void)fmt;
+#endif
 }
 
 void on_terminate() {
     if (g_in_abort_hook.exchange(true)) {
         diagAbortWithResult(MAKERESULT(kZweiDiagModule, g_boot_stage.load() | 0x200u));
     }
+#ifdef ZWEINX_ENABLE_DEBUG
     const char* what_str = "unknown exception";
     if (auto ep = std::current_exception()) {
         try {
@@ -75,14 +86,17 @@ void on_terminate() {
     std::snprintf(line, sizeof(line), "[ZweiNX TERMINATE S%02u] %s",
                   g_boot_stage.load(), what_str);
     write_boot_log_line(line);
+#endif
     diagAbortWithResult(MAKERESULT(kZweiDiagModule, g_boot_stage.load() | 0x200u));
 }
 
 void on_atexit() {
     if (g_clean_exit.load() || g_in_abort_hook.exchange(true)) return;
+#ifdef ZWEINX_ENABLE_DEBUG
     char line[160];
     std::snprintf(line, sizeof(line), "[ZweiNX UNEXPECTED_EXIT S%02u]", g_boot_stage.load());
     write_boot_log_line(line);
+#endif
     diagAbortWithResult(MAKERESULT(kZweiDiagModule, g_boot_stage.load() | 0x300u));
 }
 
@@ -226,11 +240,47 @@ void copy_dir_recursive(const std::string& src_dir, const std::string& dst_dir) 
 
 } // namespace
 
+int main(int argc, char* argv[]);
+
+extern "C" {
+alignas(16) __attribute__((used, externally_visible)) u8 __nx_exception_stack[0x8000];
+__attribute__((used, externally_visible)) u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
+
+__attribute__((used, externally_visible)) void __libnx_exception_handler(ThreadExceptionDump* ctx) {
+#ifdef ZWEINX_ENABLE_DEBUG
+    const u64 main_va = reinterpret_cast<u64>(&main);
+    const s64 pc_rel = static_cast<s64>(ctx->pc.x - main_va);
+    const s64 lr_rel = static_cast<s64>(ctx->lr.x - main_va);
+    uint32_t prof_id = 0xFFFFu;
+    uint32_t prof_va = 0u;
+#ifdef ZWEINX_PROFILE_RECOMP
+    prof_id = zweinx::runtime::prof::g_cur_id;
+    if (prof_id < zweinx::runtime::prof::kMaxSlots) {
+        prof_va = zweinx::runtime::prof::g_slots[prof_id].va;
+    }
+#endif
+    char msg[512];
+    std::snprintf(msg, sizeof(msg),
+                  "[ZweiNX EXC] desc=0x%X esr=0x%X pc=0x%llX(main%+lld) lr=0x%llX(main%+lld) sp=0x%llX far=0x%llX prof_id=%u(sub_%08x)",
+                  ctx->error_desc, ctx->esr,
+                  static_cast<unsigned long long>(ctx->pc.x), static_cast<long long>(pc_rel),
+                  static_cast<unsigned long long>(ctx->lr.x), static_cast<long long>(lr_rel),
+                  static_cast<unsigned long long>(ctx->sp.x),
+                  static_cast<unsigned long long>(ctx->far.x),
+                  prof_id, prof_va);
+    write_boot_log_line(msg);
+#endif
+    diagAbortWithResult(MAKERESULT(kZweiDiagModule, 0x400u | (ctx->error_desc & 0xffu)));
+}
+}
+
 extern "C" __attribute__((used, externally_visible)) void __wrap_abort(void) {
     if (!g_in_abort_hook.exchange(true)) {
+#ifdef ZWEINX_ENABLE_DEBUG
         char line[160];
         std::snprintf(line, sizeof(line), "[ZweiNX ABORT S%02u] abort() invoked", g_boot_stage.load());
         write_boot_log_line(line);
+#endif
     }
     diagAbortWithResult(MAKERESULT(kZweiDiagModule, g_boot_stage.load() | 0x100u));
 }
@@ -239,13 +289,15 @@ int main(int, char**) {
     std::set_terminate(on_terminate);
     std::atexit(on_atexit);
 
-    const Result sock_rc = socketInitializeDefault();
     int nxlink_fd = -1;
+#ifdef ZWEINX_ENABLE_DEBUG
+    const Result sock_rc = socketInitializeDefault();
     if (R_SUCCEEDED(sock_rc)) {
         nxlink_fd = nxlinkStdio();
     }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
+#endif
 
     u64 total_mem = 0;
     u64 used_mem = 0;
@@ -254,26 +306,132 @@ int main(int, char**) {
     const AppletType atype = appletGetAppletType();
     const AppletOperationMode op_mode = appletGetOperationMode();
     const bool is_docked = (op_mode == AppletOperationMode_Console);
-    const uint32_t disp_w = is_docked ? 1920u : 1280u;
-    const uint32_t disp_h = is_docked ? 1080u : 720u;
+    const uint32_t out_w = is_docked ? 1920u : 1280u;
+    const uint32_t out_h = is_docked ? 1080u : 720u;
 
-    trace_stage(1, "Boot start | appletType=%d | opMode=%d (%ux%u) | totalMem=%llu MiB | usedMem=%llu MiB | nxlink=%d",
+    trace_stage(1, "Boot start | appletType=%d | opMode=%d (logical=1920x1080 out=%ux%u) | totalMem=%llu MiB | usedMem=%llu MiB | nxlink=%d",
                 static_cast<int>(atype),
-                static_cast<int>(op_mode), disp_w, disp_h,
+                static_cast<int>(op_mode), out_w, out_h,
                 static_cast<unsigned long long>(total_mem / (1024ull * 1024ull)),
                 static_cast<unsigned long long>(used_mem / (1024ull * 1024ull)),
                 nxlink_fd);
+    static constexpr u32 kTargetCpuHz = 1224000000u;
+    static constexpr u32 kTargetGpuHandheldHz = 460800000u;
+    static constexpr u32 kTargetEmcHz = 1600000000u;
+    static constexpr u32 kApmCfgHandheldBoost = 0x92220007u; // Cpu1020MhzGpu460MhzEmc1600Mhz
     struct SystemClockGuard {
+        bool initialized = false;
         bool apm_changed = false;
         bool cpu_clk_changed = false;
         bool gpu_clk_changed = false;
         bool emc_clk_changed = false;
         u32 orig_pcfg_norm = 0;
-        u32 orig_cpu_hz = 0;
-        u32 orig_gpu_hz = 0;
-        u32 orig_emc_hz = 0;
+        u32 orig_cpu_hz = 1020000000u;
+        u32 orig_gpu_hz = 307200000u;
+        u32 orig_emc_hz = 1331200000u;
+        AppletHookCookie hook_cookie{};
+        bool hook_registered = false;
+        std::atomic<bool> reapply_requested{false};
+        std::atomic<bool> op_mode_changed{false};
+
+        static void on_applet_hook(AppletHookType hook, void* param) {
+            auto* self = static_cast<SystemClockGuard*>(param);
+            if (!self) return;
+            if (hook == AppletHookType_OnOperationMode) {
+                self->op_mode_changed.store(true, std::memory_order_release);
+            }
+            if (hook == AppletHookType_OnFocusState ||
+                hook == AppletHookType_OnResume ||
+                hook == AppletHookType_OnOperationMode) {
+                self->reapply_requested.store(true, std::memory_order_release);
+            }
+        }
+
+        void register_hook() {
+            if (!hook_registered) {
+                appletHook(&hook_cookie, &SystemClockGuard::on_applet_hook, this);
+                hook_registered = true;
+            }
+        }
+
+        void apply_target_clocks(const char* reason) {
+            ApmPerformanceMode pm = ApmPerformanceMode_Invalid;
+            u32 pcfg_norm = 0, pcfg_boost = 0;
+            u32 cpu_hz = 0, cpu_hz_after = 0, gpu_hz = 0, gpu_hz_after = 0, emc_hz = 0, emc_hz_after = 0;
+            Result rc_apm = 0, rc_cpu = 0, rc_gpu = 0, rc_emc = 0;
+
+            // Apply APM profile before clkrst so APM does not clobber CPU back down to 1020 MHz.
+            if (R_SUCCEEDED(apmInitialize())) {
+                apmGetPerformanceMode(&pm);
+                apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &pcfg_norm);
+                apmGetPerformanceConfiguration(ApmPerformanceMode_Boost, &pcfg_boost);
+                if (!initialized) {
+                    orig_pcfg_norm = pcfg_norm;
+                }
+                if (pm == ApmPerformanceMode_Normal && pcfg_norm != kApmCfgHandheldBoost) {
+                    rc_apm = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, kApmCfgHandheldBoost);
+                    if (R_SUCCEEDED(rc_apm)) apm_changed = true;
+                }
+                apmExit();
+            }
+
+            if (R_SUCCEEDED(clkrstInitialize())) {
+                ClkrstSession s_cpu{}, s_gpu{}, s_emc{};
+                if (R_SUCCEEDED(clkrstOpenSession(&s_cpu, PcvModuleId_CpuBus, 3))) {
+                    clkrstGetClockRate(&s_cpu, &cpu_hz);
+                    if (!initialized && cpu_hz > 0u && cpu_hz <= 1020000000u) {
+                        orig_cpu_hz = cpu_hz;
+                    }
+                    if (cpu_hz > 0u && cpu_hz < kTargetCpuHz) {
+                        rc_cpu = clkrstSetClockRate(&s_cpu, kTargetCpuHz);
+                        if (R_SUCCEEDED(rc_cpu)) cpu_clk_changed = true;
+                    }
+                    clkrstGetClockRate(&s_cpu, &cpu_hz_after);
+                    clkrstCloseSession(&s_cpu);
+                }
+                if (R_SUCCEEDED(clkrstOpenSession(&s_gpu, PcvModuleId_GPU, 3))) {
+                    clkrstGetClockRate(&s_gpu, &gpu_hz);
+                    if (!initialized && gpu_hz > 0u && gpu_hz <= 384000000u) {
+                        orig_gpu_hz = gpu_hz;
+                    }
+                    if (pm == ApmPerformanceMode_Normal && gpu_hz > 0u && gpu_hz < kTargetGpuHandheldHz) {
+                        rc_gpu = clkrstSetClockRate(&s_gpu, kTargetGpuHandheldHz);
+                        if (R_SUCCEEDED(rc_gpu)) gpu_clk_changed = true;
+                    }
+                    clkrstGetClockRate(&s_gpu, &gpu_hz_after);
+                    clkrstCloseSession(&s_gpu);
+                }
+                if (R_SUCCEEDED(clkrstOpenSession(&s_emc, PcvModuleId_EMC, 3))) {
+                    clkrstGetClockRate(&s_emc, &emc_hz);
+                    if (!initialized && emc_hz > 0u && emc_hz <= 1331200000u) {
+                        orig_emc_hz = emc_hz;
+                    }
+                    if (emc_hz > 0u && emc_hz < kTargetEmcHz) {
+                        rc_emc = clkrstSetClockRate(&s_emc, kTargetEmcHz);
+                        if (R_SUCCEEDED(rc_emc)) emc_clk_changed = true;
+                    }
+                    clkrstGetClockRate(&s_emc, &emc_hz_after);
+                    clkrstCloseSession(&s_emc);
+                }
+                clkrstExit();
+            }
+            initialized = true;
+            trace_stage(10, "Clocks[%s] | pm=%d cfgNorm=0x%08X(apmRc=0x%X) cfgBoost=0x%08X cpu=%.1f->%.1fMHz(rc=0x%X) gpu=%.1f->%.1fMHz(rc=0x%X) emc=%.1f->%.1fMHz(rc=0x%X)",
+                        reason, static_cast<int>(pm), pcfg_norm, static_cast<unsigned int>(rc_apm),
+                        pcfg_boost,
+                        static_cast<double>(cpu_hz) * 1e-6, static_cast<double>(cpu_hz_after) * 1e-6,
+                        static_cast<unsigned int>(rc_cpu),
+                        static_cast<double>(gpu_hz) * 1e-6, static_cast<double>(gpu_hz_after) * 1e-6,
+                        static_cast<unsigned int>(rc_gpu),
+                        static_cast<double>(emc_hz) * 1e-6, static_cast<double>(emc_hz_after) * 1e-6,
+                        static_cast<unsigned int>(rc_emc));
+        }
 
         ~SystemClockGuard() {
+            if (hook_registered) {
+                appletUnhook(&hook_cookie);
+                hook_registered = false;
+            }
             if ((cpu_clk_changed || gpu_clk_changed || emc_clk_changed) && R_SUCCEEDED(clkrstInitialize())) {
                 if (cpu_clk_changed && orig_cpu_hz > 0u) {
                     ClkrstSession s_cpu{};
@@ -304,64 +462,8 @@ int main(int, char**) {
             }
         }
     } clock_guard;
-    {
-        ApmPerformanceMode pm = ApmPerformanceMode_Invalid;
-        u32 pcfg_boost = 0, cpu_hz = 0, cpu_hz_after = 0, gpu_hz = 0, gpu_hz_after = 0, emc_hz = 0, emc_hz_after = 0;
-        Result rc_apm = 0, rc_cpu = 0, rc_gpu = 0, rc_emc = 0;
-        const bool apm_ok = R_SUCCEEDED(apmInitialize());
-        apmGetPerformanceMode(&pm);
-        apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &clock_guard.orig_pcfg_norm);
-        apmGetPerformanceConfiguration(ApmPerformanceMode_Boost, &pcfg_boost);
-
-        if (R_SUCCEEDED(clkrstInitialize())) {
-            ClkrstSession s_cpu{}, s_gpu{}, s_emc{};
-            if (R_SUCCEEDED(clkrstOpenSession(&s_cpu, PcvModuleId_CpuBus, 3))) {
-                clkrstGetClockRate(&s_cpu, &cpu_hz);
-                clock_guard.orig_cpu_hz = cpu_hz;
-                if (cpu_hz > 0u && cpu_hz < 1224000000u) {
-                    rc_cpu = clkrstSetClockRate(&s_cpu, 1224000000u);
-                    if (R_SUCCEEDED(rc_cpu)) clock_guard.cpu_clk_changed = true;
-                }
-                clkrstGetClockRate(&s_cpu, &cpu_hz_after);
-                clkrstCloseSession(&s_cpu);
-            }
-            if (R_SUCCEEDED(clkrstOpenSession(&s_gpu, PcvModuleId_GPU, 3))) {
-                clkrstGetClockRate(&s_gpu, &gpu_hz);
-                clock_guard.orig_gpu_hz = gpu_hz;
-                if (pm == ApmPerformanceMode_Normal && clock_guard.orig_pcfg_norm != 0x00020004u) {
-                    rc_apm = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, 0x00020004u);
-                    if (R_SUCCEEDED(rc_apm)) clock_guard.apm_changed = true;
-                }
-                if (pm == ApmPerformanceMode_Normal && gpu_hz > 0u && gpu_hz < 460800000u) {
-                    rc_gpu = clkrstSetClockRate(&s_gpu, 460800000u);
-                    if (R_SUCCEEDED(rc_gpu)) clock_guard.gpu_clk_changed = true;
-                }
-                clkrstGetClockRate(&s_gpu, &gpu_hz_after);
-                clkrstCloseSession(&s_gpu);
-            }
-            if (R_SUCCEEDED(clkrstOpenSession(&s_emc, PcvModuleId_EMC, 3))) {
-                clkrstGetClockRate(&s_emc, &emc_hz);
-                clock_guard.orig_emc_hz = emc_hz;
-                if (emc_hz > 0u && emc_hz < 1600000000u) {
-                    rc_emc = clkrstSetClockRate(&s_emc, 1600000000u);
-                    if (R_SUCCEEDED(rc_emc)) clock_guard.emc_clk_changed = true;
-                }
-                clkrstGetClockRate(&s_emc, &emc_hz_after);
-                clkrstCloseSession(&s_emc);
-            }
-            clkrstExit();
-        }
-        if (apm_ok) apmExit();
-        trace_stage(1, "Clocks | pm=%d cfgNorm=0x%08X(apmRc=0x%X) cfgBoost=0x%08X cpu=%.1f->%.1fMHz(rc=0x%X) gpu=%.1f->%.1fMHz(rc=0x%X) emc=%.1f->%.1fMHz(rc=0x%X)",
-                    static_cast<int>(pm), clock_guard.orig_pcfg_norm, static_cast<unsigned int>(rc_apm),
-                    pcfg_boost,
-                    static_cast<double>(cpu_hz) * 1e-6, static_cast<double>(cpu_hz_after) * 1e-6,
-                    static_cast<unsigned int>(rc_cpu),
-                    static_cast<double>(gpu_hz) * 1e-6, static_cast<double>(gpu_hz_after) * 1e-6,
-                    static_cast<unsigned int>(rc_gpu),
-                    static_cast<double>(emc_hz) * 1e-6, static_cast<double>(emc_hz_after) * 1e-6,
-                    static_cast<unsigned int>(rc_emc));
-    }
+    clock_guard.register_hook();
+    clock_guard.apply_target_clocks("boot");
 
     const Result romfs_rc = romfsInit();
     trace_stage(2, "romfsInit rc=0x%08X", static_cast<unsigned int>(romfs_rc));
@@ -376,7 +478,9 @@ int main(int, char**) {
         write_boot_log_line(msg);
         show_error_console(msg);
         if (R_SUCCEEDED(romfs_rc)) romfsExit();
+#ifdef ZWEINX_ENABLE_DEBUG
         if (R_SUCCEEDED(sock_rc)) socketExit();
+#endif
         g_clean_exit.store(true);
         return 0;
     }
@@ -405,7 +509,9 @@ int main(int, char**) {
             write_boot_log_line(buf);
             show_error_console(buf);
             if (R_SUCCEEDED(romfs_rc)) romfsExit();
+#ifdef ZWEINX_ENABLE_DEBUG
             if (R_SUCCEEDED(sock_rc)) socketExit();
+#endif
             g_clean_exit.store(true);
             return 0;
         }
@@ -421,7 +527,9 @@ int main(int, char**) {
             trace_stage(6, "PE32 load failed: %s", err.c_str());
             show_error_console(("PE32 load error: " + err).c_str());
             if (R_SUCCEEDED(romfs_rc)) romfsExit();
+#ifdef ZWEINX_ENABLE_DEBUG
             if (R_SUCCEEDED(sock_rc)) socketExit();
+#endif
             g_clean_exit.store(true);
             return 0;
         }
@@ -441,44 +549,62 @@ int main(int, char**) {
         } save_guard;
 
         auto deko = std::make_unique<zweinx::rhi::Deko3dBackend>();
+        deko->set_output_resolution(out_w, out_h);
         auto d3d9 = std::make_unique<zweinx::hle::D3D9Hle>(*arena, deko.get());
         auto win32 = std::make_unique<zweinx::hle::Win32Hle>(*arena, vfs, *d3d9);
         win32->bind_imports_from_arena();
-        win32->set_display_resolution(disp_w, disp_h);
+        win32->set_display_resolution(1920u, 1080u);
         win32->set_force_chinese_lang(true);
         std::string active_save_dir = "sdmc:/switch/ZweiNX/save";
-        if (envIsNso()) {
-            const Result acc_rc = accountInitialize(AccountServiceType_Application);
-            if (R_SUCCEEDED(acc_rc)) {
-                AccountUid uid{};
-                Result uid_rc = accountGetPreselectedUser(&uid);
-                if (R_FAILED(uid_rc) || !accountUidIsValid(&uid)) {
-                    uid_rc = accountGetLastOpenedUser(&uid);
+        {
+            auto try_fetch_uid = [](AccountServiceType svc_type, AccountUid& out_uid, Result& out_acc_rc, Result& out_uid_rc) -> bool {
+                out_acc_rc = accountInitialize(svc_type);
+                if (R_FAILED(out_acc_rc)) return false;
+                out_uid_rc = accountGetPreselectedUser(&out_uid);
+                if (R_FAILED(out_uid_rc) || !accountUidIsValid(&out_uid)) {
+                    out_uid_rc = accountGetLastOpenedUser(&out_uid);
                 }
-                if (R_FAILED(uid_rc) || !accountUidIsValid(&uid)) {
+                if (R_FAILED(out_uid_rc) || !accountUidIsValid(&out_uid)) {
                     s32 total = 0;
-                    uid_rc = accountListAllUsers(&uid, 1, &total);
+                    out_uid_rc = accountListAllUsers(&out_uid, 1, &total);
                 }
                 accountExit();
-                if (R_SUCCEEDED(uid_rc) && accountUidIsValid(&uid)) {
-                    const Result sm_rc = fsdevMountSaveData("save", 0x01005a5745492000ull, uid);
-                    if (R_SUCCEEDED(sm_rc)) {
-                        save_guard.mounted = true;
-                        active_save_dir = "save:/";
-                        if (!dir_has_entries("save:/") && dir_has_entries("sdmc:/switch/ZweiNX/save")) {
-                            copy_dir_recursive("sdmc:/switch/ZweiNX/save", "save:/");
-                            fsdevCommitDevice("save");
-                            trace_stage(7, "Migrated legacy saves from sdmc:/switch/ZweiNX/save -> save:/");
-                        }
-                        trace_stage(7, "Mounted Switch standard user save: save:/");
-                    } else {
-                        trace_stage(7, "fsdevMountSaveData failed rc=0x%08X, fallback to sdmc", static_cast<unsigned int>(sm_rc));
+                return R_SUCCEEDED(out_uid_rc) && accountUidIsValid(&out_uid);
+            };
+            AccountUid uid{};
+            Result acc_rc = 0;
+            Result uid_rc = 0;
+            bool has_uid = try_fetch_uid(AccountServiceType_Application, uid, acc_rc, uid_rc);
+            if (!has_uid) {
+                Result sys_acc_rc = 0;
+                Result sys_uid_rc = 0;
+                if (try_fetch_uid(AccountServiceType_System, uid, sys_acc_rc, sys_uid_rc)) {
+                    has_uid = true;
+                    acc_rc = sys_acc_rc;
+                    uid_rc = sys_uid_rc;
+                }
+            }
+            if (has_uid) {
+                const Result sm_rc = fsdevMountSaveData("save", 0x01005a5745492000ull, uid);
+                if (R_SUCCEEDED(sm_rc)) {
+                    save_guard.mounted = true;
+                    active_save_dir = "save:/";
+                    if (!dir_has_entries("save:/") && dir_has_entries("sdmc:/switch/ZweiNX/save")) {
+                        copy_dir_recursive("sdmc:/switch/ZweiNX/save", "save:/");
+                        fsdevCommitDevice("save");
+                        trace_stage(7, "Migrated legacy saves from sdmc:/switch/ZweiNX/save -> save:/");
                     }
+                    trace_stage(7, "Mounted Switch standard user save: save:/ (nso=%d uid=%016llx%016llx)",
+                                envIsNso() ? 1 : 0,
+                                static_cast<unsigned long long>(uid.uid[1]),
+                                static_cast<unsigned long long>(uid.uid[0]));
                 } else {
-                    trace_stage(7, "No valid AccountUid (rc=0x%08X), fallback to sdmc", static_cast<unsigned int>(uid_rc));
+                    trace_stage(7, "fsdevMountSaveData failed rc=0x%08X (nso=%d), fallback to sdmc",
+                                static_cast<unsigned int>(sm_rc), envIsNso() ? 1 : 0);
                 }
             } else {
-                trace_stage(7, "accountInitialize failed rc=0x%08X, fallback to sdmc", static_cast<unsigned int>(acc_rc));
+                trace_stage(7, "AccountUid unavailable (accRc=0x%08X uidRc=0x%08X nso=%d), fallback to sdmc",
+                            static_cast<unsigned int>(acc_rc), static_cast<unsigned int>(uid_rc), envIsNso() ? 1 : 0);
             }
         }
         win32->set_save_dir(active_save_dir);
@@ -487,8 +613,30 @@ int main(int, char**) {
                 fsdevCommitDevice("save");
             });
         }
-        win32->set_input_poll_callback([&pad](zweinx::hle::InputSnapshot& snap) {
+        const u64 clock_boot_tick = armGetSystemTick();
+        const u64 tick_freq = armGetSystemTickFreq();
+        int clock_settle_stage = 0;
+        win32->set_input_poll_callback([&pad, &clock_guard, deko_ptr = deko.get(), clock_boot_tick, tick_freq, &clock_settle_stage](zweinx::hle::InputSnapshot& snap) {
             poll_switch_pad(pad, snap);
+            if (clock_guard.op_mode_changed.exchange(false, std::memory_order_acq_rel)) {
+                const bool docked_now = (appletGetOperationMode() == AppletOperationMode_Console);
+                const uint32_t nw = docked_now ? 1920u : 1280u;
+                const uint32_t nh = docked_now ? 1080u : 720u;
+                deko_ptr->set_output_resolution(nw, nh);
+                trace_stage(10, "OperationMode changed -> docked=%d out=%ux%u", docked_now ? 1 : 0, nw, nh);
+            }
+            if (clock_guard.reapply_requested.exchange(false, std::memory_order_acq_rel)) {
+                clock_guard.apply_target_clocks("applet_hook");
+            } else if (clock_settle_stage < 2 && tick_freq > 0u) {
+                const u64 elapsed = armGetSystemTick() - clock_boot_tick;
+                if (clock_settle_stage == 0 && elapsed >= tick_freq * 2ull) {
+                    clock_settle_stage = 1;
+                    clock_guard.apply_target_clocks("settle_2s");
+                } else if (clock_settle_stage == 1 && elapsed >= tick_freq * 6ull) {
+                    clock_settle_stage = 2;
+                    clock_guard.apply_target_clocks("settle_6s");
+                }
+            }
         });
 
         trace_stage(8, "Registering static recompiled functions...");
@@ -558,8 +706,29 @@ int main(int, char**) {
         zweinx::runtime::mem_w32(mem, ctx.fs_base + 0x24u, 1u);
 
         zweinx::runtime::push32(&ctx, mem, 0xdeadbeefu);
-        trace_stage(9, "Entering ZWEI2PDX9 EP=0x%08X", arena->entry_point_va());
-        win32->dispatch_indirect(ctx, arena->entry_point_va());
+        clock_guard.apply_target_clocks("pre_ep");
+        trace_stage(9, "Entering ZWEI2PDX9 EP=0x%08X (4 MiB stack thread)", arena->entry_point_va());
+        struct EpThreadArgs {
+            zweinx::hle::Win32Hle* win32;
+            zweinx::runtime::GuestCtx* ctx;
+            uint32_t ep_va;
+        } ep_args{win32.get(), &ctx, arena->entry_point_va()};
+        Thread ep_thread{};
+        const Result thr_rc = threadCreate(
+            &ep_thread,
+            [](void* arg) {
+                auto* a = static_cast<EpThreadArgs*>(arg);
+                a->win32->dispatch_indirect(*a->ctx, a->ep_va);
+            },
+            &ep_args, nullptr, 0x400000u, 0x2Cu, -2);
+        if (R_SUCCEEDED(thr_rc)) {
+            threadStart(&ep_thread);
+            threadWaitForExit(&ep_thread);
+            threadClose(&ep_thread);
+        } else {
+            trace_stage(9, "threadCreate(4MiB) failed rc=0x%08X, running on main thread", static_cast<unsigned int>(thr_rc));
+            win32->dispatch_indirect(ctx, arena->entry_point_va());
+        }
 
         const bool shaders_ok = deko->default_shaders_loaded();
         const uint32_t tex_used_mb = deko->tex_pool_used_bytes() / (1024u * 1024u);
@@ -583,6 +752,7 @@ int main(int, char**) {
         deko->shutdown();
         trace_stage(12, "Deko3dBackend shutdown complete");
 
+#ifdef ZWEINX_ENABLE_DEBUG
         char summary[512];
         std::snprintf(summary, sizeof(summary),
                       "ZWEI2PDX9 exited.\n"
@@ -601,6 +771,10 @@ int main(int, char**) {
             show_error_console(summary);
         }
 #else
+        (void)shaders_ok;
+        (void)tex_used_mb;
+#endif
+#else
         show_error_console("Built without extracted/recomp chunks. Run tools/x86_lifter.py first.");
 #endif
     } catch (const std::exception& e) {
@@ -616,7 +790,9 @@ int main(int, char**) {
     }
 
     if (R_SUCCEEDED(romfs_rc)) romfsExit();
+#ifdef ZWEINX_ENABLE_DEBUG
     if (R_SUCCEEDED(sock_rc)) socketExit();
+#endif
     g_clean_exit.store(true);
     return 0;
 }

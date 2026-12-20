@@ -671,4 +671,172 @@ inline bool fast_sub_00457960_skip_spheres(GuestCtx* __restrict ctx, uint8_t* __
     return j >= tri_cnt;
 }
 
+// Fast bounding-sphere broadphase skip for sub_0045c890 inner loop (L_0045cd11).
+inline bool fast_sub_0045c890_skip_spheres(GuestCtx* __restrict ctx, uint8_t* __restrict mem) {
+    int32_t j = static_cast<int32_t>(mem_r32(mem, ctx->ebp - 0x1c8u));
+    const uint32_t mesh = mem_r32(mem, ctx->ebp - 0x23cu);
+    const uint32_t idx = mem_r32(mem, ctx->ebp - 0x148u);
+    const uint32_t cnt_arr = mem_r32(mem, mesh + 0x6cu);
+    const int32_t tri_cnt = static_cast<int32_t>(mem_r32(mem, cnt_arr + 8u * idx));
+    if (j >= tri_cnt) return true;
+
+    const uint32_t sph_arr = mem_r32(mem, mesh + 0x70u);
+    const uint32_t sph_base = mem_r32(mem, sph_arr + 8u * idx + 4u);
+    int32_t k = static_cast<int32_t>(mem_r32(mem, ctx->ebp - 0x19cu));
+    if (k < 0) return false;
+    const uint64_t rem_tris = static_cast<uint64_t>(static_cast<int64_t>(tri_cnt) - j + 2) / 3u;
+    const uint64_t sph_bytes = rem_tris * 16u;
+    const uint32_t start_va = sph_base + static_cast<uint32_t>(k) * 16u;
+    if (sph_bytes == 0u || sph_bytes > GuestArena::kArenaSize ||
+        !guest_in_bounds(start_va, static_cast<uint32_t>(sph_bytes))) {
+        return false;
+    }
+
+    float off[3], q[3];
+    std::memcpy(off, guest_read_ptr(mem, ctx->ebp - 0x1e8u, 12u), 12u);
+    std::memcpy(q, guest_read_ptr(mem, ctx->ebp - 0x228u, 12u), 12u);
+    const double q_rad = static_cast<double>(mem_rf32(mem, ctx->ebx + 0xcu));
+
+    const uint8_t* sp = guest_ptr(mem, start_va);
+    uint32_t skipped = 0u;
+    while (j < tri_cnt) {
+        float s[4];
+        std::memcpy(s, sp, 16u);
+        const float dx = (s[0] + off[0]) - q[0];
+        const float dy = (s[1] + off[1]) - q[1];
+        const float dz = (s[2] + off[2]) - q[2];
+        const double d_dist = static_cast<double>(dx * dx + dy * dy + dz * dz);
+        const double sum = static_cast<double>(s[3]) + q_rad;
+        if (!(d_dist > sum * sum)) {
+            break;
+        }
+        ++skipped;
+        j += 3;
+        ++k;
+        sp += 16;
+    }
+    if (skipped > 0u) {
+        mem_w32(mem, ctx->ebp - 0x1c8u, static_cast<uint32_t>(j));
+        mem_w32(mem, ctx->ebp - 0x19cu, static_cast<uint32_t>(k));
+        mem_w32(mem, 0x02d8b778u, mem_r32(mem, 0x02d8b778u) + skipped);
+    }
+    return j >= tri_cnt;
+}
+
+// Fast bounding-sphere broadphase skip for sub_0044c3d0 inner loop (L_0044c7f8).
+inline bool fast_sub_0044c3d0_skip_spheres(GuestCtx* __restrict ctx, uint8_t* __restrict mem) {
+    int32_t j = static_cast<int32_t>(mem_r32(mem, ctx->ebp - 0x188u));
+    const uint32_t mesh = mem_r32(mem, ctx->ebp - 0x1fcu);
+    const uint32_t idx = mem_r32(mem, ctx->ebp - 0x118u);
+    const uint32_t cnt_arr = mem_r32(mem, mesh + 0x6cu);
+    const int32_t tri_cnt = static_cast<int32_t>(mem_r32(mem, cnt_arr + 8u * idx));
+    if (j >= tri_cnt) return true;
+
+    const uint32_t sph_arr = mem_r32(mem, mesh + 0x70u);
+    const uint32_t sph_base = mem_r32(mem, sph_arr + 8u * idx + 4u);
+    int32_t k = static_cast<int32_t>(mem_r32(mem, ctx->ebp - 0x16cu));
+    if (k < 0) return false;
+    const uint64_t rem_tris = static_cast<uint64_t>(static_cast<int64_t>(tri_cnt) - j + 2) / 3u;
+    const uint64_t sph_bytes = rem_tris * 16u;
+    const uint32_t start_va = sph_base + static_cast<uint32_t>(k) * 16u;
+    if (sph_bytes == 0u || sph_bytes > GuestArena::kArenaSize ||
+        !guest_in_bounds(start_va, static_cast<uint32_t>(sph_bytes))) {
+        return false;
+    }
+
+    float q[3];
+    std::memcpy(q, guest_read_ptr(mem, ctx->ebp - 0x1e8u, 12u), 12u);
+    const double q_rad = static_cast<double>(mem_rf32(mem, ctx->ebx + 0xcu));
+
+    const uint8_t* sp = guest_ptr(mem, start_va);
+    uint32_t skipped = 0u;
+    while (j < tri_cnt) {
+        float s[4];
+        std::memcpy(s, sp, 16u);
+        const float dx = q[0] - s[0];
+        const float dy = q[1] - s[1];
+        const float dz = q[2] - s[2];
+        const double d_dist = static_cast<double>(dx * dx + dy * dy + dz * dz);
+        const double sum = static_cast<double>(s[3]) + q_rad;
+        if (!(d_dist > sum * sum)) {
+            break;
+        }
+        ++skipped;
+        j += 3;
+        ++k;
+        sp += 16;
+    }
+    if (skipped > 0u) {
+        mem_w32(mem, ctx->ebp - 0x188u, static_cast<uint32_t>(j));
+        mem_w32(mem, ctx->ebp - 0x16cu, static_cast<uint32_t>(k));
+        mem_w32(mem, 0x02d8b778u, mem_r32(mem, 0x02d8b778u) + skipped);
+    }
+    return j >= tri_cnt;
+}
+
+// Fast ray-vs-bounding-sphere broadphase skip shared by sub_00453d40 (L_004540df) and sub_00454880 (L_00454bc4).
+inline bool fast_ray_skip_spheres_common(GuestCtx* __restrict ctx, uint8_t* __restrict mem,
+                                         uint32_t p0_ebp_off, uint32_t p1_ebp_off) {
+    const uint32_t mesh = mem_r32(mem, ctx->ebp - 0x1a0u);
+    const uint32_t idx = mem_r32(mem, ctx->ebp - 0x16cu);
+    int32_t t = static_cast<int32_t>(mem_r32(mem, ctx->ebp - 0x168u));
+    const uint32_t cnt_arr = mem_r32(mem, mesh + 0x6cu);
+    const int32_t idx_cnt = static_cast<int32_t>(mem_r32(mem, cnt_arr + 8u * idx));
+    const int32_t num_tris = idx_cnt / 3;
+    if (t >= num_tris) return true;
+
+    const uint32_t sph_arr = mem_r32(mem, mesh + 0x70u);
+    if (sph_arr == 0u || t < 0) return false;
+    const uint32_t sph_base = mem_r32(mem, sph_arr + 8u * idx + 4u);
+    const uint64_t rem_tris = static_cast<uint64_t>(static_cast<int64_t>(num_tris) - t);
+    const uint64_t sph_bytes = rem_tris * 16u;
+    const uint32_t start_va = sph_base + static_cast<uint32_t>(t) * 16u;
+    if (sph_bytes == 0u || sph_bytes > GuestArena::kArenaSize ||
+        !guest_in_bounds(start_va, static_cast<uint32_t>(sph_bytes))) {
+        return false;
+    }
+
+    const uint32_t p0_va = mem_r32(mem, ctx->ebp + p0_ebp_off);
+    const uint32_t p1_va = mem_r32(mem, ctx->ebp + p1_ebp_off);
+    float p0[3], p1[3];
+    std::memcpy(p0, guest_read_ptr(mem, p0_va, 12u), 12u);
+    std::memcpy(p1, guest_read_ptr(mem, p1_va, 12u), 12u);
+    const float lx = p1[0] - p0[0];
+    const float ly = p1[1] - p0[1];
+    const float lz = p1[2] - p0[2];
+    const float len2 = lx * lx + ly * ly + lz * lz;
+    if (!(len2 > 0.0f)) return false;
+
+    const uint8_t* sp = guest_ptr(mem, start_va);
+    const int32_t t0 = t;
+    while (t < num_tris) {
+        float s[4];
+        std::memcpy(s, sp, 16u);
+        const float dot = (s[0] - p0[0]) * lx + (s[1] - p0[1]) * ly + (s[2] - p0[2]) * lz;
+        const float u = dot / len2;
+        const float rx = (lx * u + p0[0]) - s[0];
+        const float ry = (ly * u + p0[1]) - s[1];
+        const float rz = (lz * u + p0[2]) - s[2];
+        const double dist2 = static_cast<double>(rx * rx + ry * ry + rz * rz);
+        const double r = static_cast<double>(s[3]);
+        if (!(dist2 > r * r)) {
+            break;
+        }
+        ++t;
+        sp += 16;
+    }
+    if (t != t0) {
+        mem_w32(mem, ctx->ebp - 0x168u, static_cast<uint32_t>(t));
+    }
+    return t >= num_tris;
+}
+
+inline bool fast_sub_00453d40_skip_spheres(GuestCtx* __restrict ctx, uint8_t* __restrict mem) {
+    return fast_ray_skip_spheres_common(ctx, mem, 0x14u, 0x18u);
+}
+
+inline bool fast_sub_00454880_skip_spheres(GuestCtx* __restrict ctx, uint8_t* __restrict mem) {
+    return fast_ray_skip_spheres_common(ctx, mem, 0x10u, 0x14u);
+}
+
 } // namespace zweinx::runtime

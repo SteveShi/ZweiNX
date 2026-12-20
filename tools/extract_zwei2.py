@@ -304,12 +304,13 @@ def translate_vs_to_glsl(asm_text: str) -> str:
 
     out.append("    float yFlip = (u_c[96].x < 0.0) ? -1.0 : 1.0;")
     out.append("    gl_Position = vec4(oPos.x, oPos.y * yFlip, oPos.z * 2.0 - oPos.w, oPos.w);")
-    out.append("    v_oD0 = oD0;")
-    out.append("    v_oD1 = oD1;")
+    # Direct3D 9 vs_1_1 hardware clamps oD0, oD1, and oFog to [0, 1] per vertex before interpolation.
+    out.append("    v_oD0 = clamp(oD0, 0.0, 1.0);")
+    out.append("    v_oD1 = clamp(oD1, 0.0, 1.0);")
     for ti in sorted(used_ot):
         out.append(f"    v_oT{ti} = oT{ti};")
     if uses_ofog:
-        out.append("    v_oFog = oFog;")
+        out.append("    v_oFog = clamp(oFog, 0.0, 1.0);")
     out.append("}")
     return "\n".join(out) + "\n"
 
