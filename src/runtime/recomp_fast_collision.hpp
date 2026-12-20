@@ -796,9 +796,10 @@ inline bool fast_sub_0040f790_find_next_entity(GuestCtx* __restrict ctx, uint8_t
             mem_r8(mem, node + 0x1899u) != 0u &&
             mem_r32(mem, node + 0xa8u) != 0u) {
             const uint32_t ent = mem_r32(mem, node + 0xb8u);
-            if (mem_rf32(mem, ent + 0x18cu) != 0.0f &&
+            if (ent != 0u &&
+                mem_rf32(mem, ent + 0x18cu) != 0.0f &&
                 mem_rf32(mem, node + 0x1fcu) > min_scale &&
-                (mem_r32(mem, ent + 0x10u) & 0x40000u) != 0u) {
+                (mem_r32(mem, ent + 0x10u) & 0x40000u) == 0u) {
                 float ox = mem_rf32(mem, node + 0x24cu + 0x30u);
                 float oy = mem_rf32(mem, node + 0x24cu + 0x34u);
                 if (ox == 0.0f) ox = 0.0f;

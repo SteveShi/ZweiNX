@@ -4,6 +4,7 @@
 #include "runtime/dsound_mixer.hpp"
 #include "runtime/guest_arena.hpp"
 #include "runtime/guest_cpu.hpp"
+#include "runtime/recomp_fast_collision.hpp"
 #include "runtime/recomp_fastmath.hpp"
 #include "runtime/vfs.hpp"
 
@@ -133,10 +134,76 @@ void test_exec_unpack_synthetic_bitexact() {
     std::cout << "[PASS] Packs::exec_unpack LZSS+RLE verified (" << out_sz << " bytes)\n";
 }
 
+void test_fast_sub_0040f790_entity_filter() {
+    auto require = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "[FAIL] " << msg << "\n";
+            std::abort();
+        }
+    };
+
+    zweinx::runtime::GuestArena arena;
+    uint8_t* mem = arena.ptr(zweinx::runtime::GuestArena::kArenaBase);
+    const uint32_t self_node = arena.guest_heap_alloc(0x2000u, 16u);
+    const uint32_t self_ent = arena.guest_heap_alloc(0x600u, 16u);
+    const uint32_t ghost_node = arena.guest_heap_alloc(0x2000u, 16u);
+    const uint32_t ghost_ent = arena.guest_heap_alloc(0x600u, 16u);
+    const uint32_t stair_node = arena.guest_heap_alloc(0x2000u, 16u);
+    const uint32_t stair_ent = arena.guest_heap_alloc(0x600u, 16u);
+    const uint32_t fake_ebp = arena.guest_heap_alloc(0x100u, 16u);
+    const uint32_t fake_esp = arena.guest_heap_alloc(0x100u, 16u);
+
+    zweinx::runtime::mem_wf32(mem, 0x0059b01cu, 0.01f);
+
+    zweinx::runtime::mem_w32(mem, self_ent + 0x49cu, 0u);
+    zweinx::runtime::mem_w32(mem, self_ent + 0x3e8u, self_node);
+    zweinx::runtime::mem_wf32(mem, self_ent + 0x4a4u, 1.0f);
+    zweinx::runtime::mem_wf32(mem, self_ent + 0x4a8u, 1.0f);
+
+    auto init_target = [&](uint32_t slot, uint32_t node, uint32_t ent, uint32_t flags10, float x, float y) {
+        zweinx::runtime::mem_w32(mem, 0x00671fe0u + 4u * slot, node);
+        zweinx::runtime::mem_w8(mem, node + 0x1899u, 0x11u);
+        zweinx::runtime::mem_w32(mem, node + 0xa8u, 1u);
+        zweinx::runtime::mem_w32(mem, node + 0xb8u, ent);
+        zweinx::runtime::mem_wf32(mem, node + 0x1fcu, 1.0f);
+        zweinx::runtime::mem_wf32(mem, node + 0x24cu + 0x30u, x);
+        zweinx::runtime::mem_wf32(mem, node + 0x24cu + 0x34u, y);
+        zweinx::runtime::mem_w32(mem, ent + 0x10u, flags10);
+        zweinx::runtime::mem_wf32(mem, ent + 0x18cu, 1.0f);
+        zweinx::runtime::mem_wf32(mem, ent + 0x4a4u, 1.0f);
+        zweinx::runtime::mem_wf32(mem, ent + 0x4a8u, 1.0f);
+    };
+    init_target(0u, ghost_node, ghost_ent, 0x40000u, 10.0f, 20.0f);
+    init_target(1u, stair_node, stair_ent, 0x00000u, 10.5f, 20.0f);
+
+    zweinx::runtime::GuestCtx ctx{};
+    ctx.esi = self_ent;
+    ctx.ebp = fake_ebp;
+    ctx.esp = fake_esp;
+    ctx.ebx = 0u;
+    zweinx::runtime::mem_wf32(mem, ctx.esp + 0x6cu, 10.0f);
+    zweinx::runtime::mem_wf32(mem, ctx.esp + 0x70u, 20.0f);
+    zweinx::runtime::mem_w32(mem, ctx.ebp + 0xcu, 0x11223344u);
+    zweinx::runtime::mem_w32(mem, ctx.ebp + 0x28u, 1u);
+
+    require(zweinx::runtime::fast_sub_0040f790_find_next_entity(&ctx, mem),
+            "expected collidable entity at slot 1");
+    require(ctx.ebx == 1u, "expected ghost entity (0x40000) at slot 0 to be skipped and slot 1 selected");
+    require(ctx.edi == 0x11223344u, "expected edi loaded from [ebp+0xc]");
+    require(ctx.edx == 1u, "expected edx loaded from [ebp+0x28]");
+
+    ctx.ebx = 2u;
+    require(!zweinx::runtime::fast_sub_0040f790_find_next_entity(&ctx, mem),
+            "expected no entity after slot 1");
+    require(ctx.ebx == 0x100u, "expected ebx == 0x100 on scan end");
+    std::cout << "[PASS] fast_sub_0040f790_find_next_entity 0x40000 no-collision bitmask\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     test_exec_unpack_synthetic_bitexact();
+    test_fast_sub_0040f790_entity_filter();
 
     if (argc < 2) {
         std::cerr << "Usage: " << argv[0] << " <path-to-Zwei-The-Ilvard-Insurrection>\n";
