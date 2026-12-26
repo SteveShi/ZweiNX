@@ -114,13 +114,51 @@ StickOutput apply_radial_deadzone(int32_t raw_x, int32_t raw_y, float deadzone =
     return {(nx / mag) * scaled, (ny / mag) * scaled};
 }
 
-void poll_switch_pad(PadState& pad, zweinx::hle::InputSnapshot& snap) {
+void autofill_keyboard_gadgets(zweinx::runtime::GuestArena& arena) {
+    if (!arena.in_bounds(0x035d9575u, 0x036263b0u - 0x035d9575u)) return;
+    uint8_t* mem = arena.ptr(zweinx::runtime::GuestArena::kArenaBase);
+
+    // Mirror sub_0052c2ce / sub_00531bc4 active gameplay gates so dialogue/menus never mutate gadget buffers.
+    if (zweinx::runtime::mem_r8(mem, 0x036263a0u) != 0u ||
+        zweinx::runtime::mem_r32(mem, 0x036261bcu) != 0u ||
+        zweinx::runtime::mem_r32(mem, 0x036261c4u) != 0u ||
+        zweinx::runtime::mem_r32(mem, 0x03626370u) != 0u) {
+        return;
+    }
+
+    if (static_cast<int8_t>(zweinx::runtime::mem_r8(mem, 0x035d9575u)) > 0) {
+        const uint8_t target_ch = zweinx::runtime::mem_r8(mem, 0x03626298u);
+        if (target_ch >= static_cast<uint8_t>('A') && target_ch <= static_cast<uint8_t>('Z')) {
+            zweinx::runtime::mem_w8(mem, 0x035d9b00u, target_ch);
+            zweinx::runtime::mem_w8(mem, 0x035d9b01u, 0u);
+            zweinx::runtime::mem_w32(mem, 0x03626374u, 1u);
+        }
+    }
+
+    if (static_cast<int8_t>(zweinx::runtime::mem_r8(mem, 0x035d9576u)) > 0) {
+        const uint32_t ans = zweinx::runtime::mem_r32(mem, 0x03626290u);
+        if (ans >= 1u && ans < 999u) {
+            char digits[8]{};
+            const int len = std::snprintf(digits, sizeof(digits), "%u", ans);
+            if (len > 0 && len <= 3) {
+                for (int i = 0; i <= len; ++i) {
+                    zweinx::runtime::mem_w8(mem, 0x035d9a80u + static_cast<uint32_t>(i),
+                                            static_cast<uint8_t>(digits[i]));
+                }
+                zweinx::runtime::mem_w32(mem, 0x0362636cu, static_cast<uint32_t>(len));
+            }
+        }
+    }
+}
+
+void poll_switch_pad(PadState& pad, zweinx::hle::InputSnapshot& snap, zweinx::runtime::GuestArena* arena) {
     if (!appletMainLoop()) {
         snap.quit_requested = true;
         return;
     }
     padUpdate(&pad);
     const u64 held = padGetButtons(&pad);
+    const u64 down = padGetButtonsDown(&pad);
     const HidAnalogStickState ls = padGetStickPos(&pad, 0);
     const HidAnalogStickState rs = padGetStickPos(&pad, 1);
     const StickOutput stick = apply_radial_deadzone(ls.x, ls.y);
@@ -156,12 +194,16 @@ void poll_switch_pad(PadState& pad, zweinx::hle::InputSnapshot& snap) {
     if (held & HidNpadButton_R) snap.buttons |= (1u << 5);    // PAD10=14 (S): Tap Food / Hold Quick Item / Menu Next Tab
     if (held & HidNpadButton_Plus) snap.buttons |= (1u << 7); // PAD06=16 (ESC): Main Menu / Pause
 
-    if ((held & HidNpadButton_ZL) || (held & HidNpadButton_StickR)) {
+    if (held & HidNpadButton_ZL) {
         snap.buttons |= (1u << 8) | (1u << 9); // Camera reset behind player
     } else if (rstick.x < -0.35f) {
         snap.buttons |= (1u << 8); // Camera rotate left
     } else if (rstick.x > 0.35f) {
         snap.buttons |= (1u << 9); // Camera rotate right
+    }
+
+    if ((down & HidNpadButton_StickR) && arena != nullptr) {
+        autofill_keyboard_gadgets(*arena);
     }
 
     std::memset(snap.key_down, 0, sizeof(snap.key_down));
@@ -616,8 +658,8 @@ int main(int, char**) {
         const u64 clock_boot_tick = armGetSystemTick();
         const u64 tick_freq = armGetSystemTickFreq();
         int clock_settle_stage = 0;
-        win32->set_input_poll_callback([&pad, &clock_guard, deko_ptr = deko.get(), clock_boot_tick, tick_freq, &clock_settle_stage](zweinx::hle::InputSnapshot& snap) {
-            poll_switch_pad(pad, snap);
+        win32->set_input_poll_callback([&pad, &clock_guard, deko_ptr = deko.get(), arena_ptr = arena.get(), clock_boot_tick, tick_freq, &clock_settle_stage](zweinx::hle::InputSnapshot& snap) {
+            poll_switch_pad(pad, snap, arena_ptr);
             if (clock_guard.op_mode_changed.exchange(false, std::memory_order_acq_rel)) {
                 const bool docked_now = (appletGetOperationMode() == AppletOperationMode_Console);
                 const uint32_t nw = docked_now ? 1920u : 1280u;

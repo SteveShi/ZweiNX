@@ -806,4 +806,25 @@ inline int fast_sub_00494d2c_cull_submeshes(GuestCtx* __restrict ctx, uint8_t* _
     }
 }
 
+// Portable TV pass in sub_00531bc4 saves/restores 0x2f2ac00 (VP) but leaves eye/lookat/W/P/V
+// overwritten with the TV camera, causing 30 Hz culling flicker on odd 60 FPS frames that skip L_005291ec.
+struct PortableTvCameraGuard {
+    uint8_t* mem;
+    uint8_t eye_lookat[32]; // 0x02d8b8ec (16B eye) + 0x02d8b8fc (16B lookat)
+    uint8_t world_mat[64];  // 0x02f2ab00 (64B world)
+    uint8_t proj_view[128]; // 0x02f2ab80 (64B proj) + 0x02f2abc0 (64B view)
+
+    explicit PortableTvCameraGuard(uint8_t* m) noexcept : mem(m) {
+        std::memcpy(eye_lookat, guest_read_ptr(mem, 0x02d8b8ecu, sizeof(eye_lookat)), sizeof(eye_lookat));
+        std::memcpy(world_mat, guest_read_ptr(mem, 0x02f2ab00u, sizeof(world_mat)), sizeof(world_mat));
+        std::memcpy(proj_view, guest_read_ptr(mem, 0x02f2ab80u, sizeof(proj_view)), sizeof(proj_view));
+    }
+
+    ~PortableTvCameraGuard() noexcept {
+        std::memcpy(guest_write_ptr(mem, 0x02d8b8ecu, sizeof(eye_lookat)), eye_lookat, sizeof(eye_lookat));
+        std::memcpy(guest_write_ptr(mem, 0x02f2ab00u, sizeof(world_mat)), world_mat, sizeof(world_mat));
+        std::memcpy(guest_write_ptr(mem, 0x02f2ab80u, sizeof(proj_view)), proj_view, sizeof(proj_view));
+    }
+};
+
 } // namespace zweinx::runtime

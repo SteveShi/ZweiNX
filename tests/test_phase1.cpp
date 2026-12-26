@@ -5,6 +5,7 @@
 #include "runtime/guest_arena.hpp"
 #include "runtime/guest_cpu.hpp"
 #include "runtime/recomp_fast_collision.hpp"
+#include "runtime/recomp_fast_draw.hpp"
 #include "runtime/recomp_fastmath.hpp"
 #include "runtime/vfs.hpp"
 
@@ -199,11 +200,62 @@ void test_fast_sub_0040f790_entity_filter() {
     std::cout << "[PASS] fast_sub_0040f790_find_next_entity 0x40000 no-collision bitmask\n";
 }
 
+void test_portable_tv_camera_guard() {
+    auto require = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "[FAIL] " << msg << "\n";
+            std::abort();
+        }
+    };
+
+    zweinx::runtime::GuestArena arena;
+    uint8_t* mem = arena.ptr(zweinx::runtime::GuestArena::kArenaBase);
+
+    auto fill_pattern = [mem](uint32_t va, uint32_t size, uint8_t seed) {
+        for (uint32_t i = 0; i < size; ++i) {
+            zweinx::runtime::mem_w8(mem, va + i, static_cast<uint8_t>(seed + i));
+        }
+    };
+    auto check_pattern = [mem, &require](uint32_t va, uint32_t size, uint8_t seed, const char* label) {
+        for (uint32_t i = 0; i < size; ++i) {
+            require(zweinx::runtime::mem_r8(mem, va + i) == static_cast<uint8_t>(seed + i), label);
+        }
+    };
+
+    fill_pattern(0x02d8b8ecu, 16u, 0x10u); // eye
+    fill_pattern(0x02d8b8fcu, 16u, 0x20u); // lookat
+    fill_pattern(0x02f2ab00u, 64u, 0x30u); // world
+    fill_pattern(0x02f2ab40u, 64u, 0x40u); // untouched gap
+    fill_pattern(0x02f2ab80u, 64u, 0x50u); // proj
+    fill_pattern(0x02f2abc0u, 64u, 0x60u); // view
+    fill_pattern(0x02f2ac00u, 64u, 0x70u); // vp (managed by game)
+
+    {
+        zweinx::runtime::PortableTvCameraGuard guard(mem);
+        fill_pattern(0x02d8b8ecu, 32u, 0xaau);
+        fill_pattern(0x02f2ab00u, 64u, 0xbbu);
+        fill_pattern(0x02f2ab40u, 64u, 0xccu);
+        fill_pattern(0x02f2ab80u, 128u, 0xddu);
+        fill_pattern(0x02f2ac00u, 64u, 0xeeu);
+    }
+
+    check_pattern(0x02d8b8ecu, 16u, 0x10u, "camera eye 0x02d8b8ec restored");
+    check_pattern(0x02d8b8fcu, 16u, 0x20u, "camera lookat 0x02d8b8fc restored");
+    check_pattern(0x02f2ab00u, 64u, 0x30u, "world matrix 0x02f2ab00 restored");
+    check_pattern(0x02f2ab40u, 64u, 0xccu, "gap 0x02f2ab40 left untouched");
+    check_pattern(0x02f2ab80u, 64u, 0x50u, "proj matrix 0x02f2ab80 restored");
+    check_pattern(0x02f2abc0u, 64u, 0x60u, "view matrix 0x02f2abc0 restored");
+    check_pattern(0x02f2ac00u, 64u, 0xeeu, "vp matrix 0x02f2ac00 left to game restore");
+
+    std::cout << "[PASS] PortableTvCameraGuard saves/restores eye, lookat, W, P, V\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     test_exec_unpack_synthetic_bitexact();
     test_fast_sub_0040f790_entity_filter();
+    test_portable_tv_camera_guard();
 
     if (argc < 2) {
         std::cerr << "Usage: " << argv[0] << " <path-to-Zwei-The-Ilvard-Insurrection>\n";

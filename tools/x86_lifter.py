@@ -974,7 +974,7 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
             else:
                 lines.append(f"    {{ XmmReg r = {read_xmm(ops[1])}; r.f32[0] = {read_f32(ops[2])}; {write_xmm(ops[0], 'r')} }}")
             lifted += 1
-        elif mnem in ("movsd", "vmovsd") and len(ops) in (2, 3):
+        elif mnem in ("movsd", "vmovsd") and len(ops) in (2, 3) and any(o.startswith("xmm") for o in ops):
             if len(ops) == 2:
                 if ops[0].startswith("xmm") and parse_mem(ops[1]):
                     lines.append(f"    {{ XmmReg t{{}}; t.f64[0] = {read_f64(ops[1])}; {write_xmm(ops[0], 't')} }}")
@@ -1559,7 +1559,7 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
         elif mnem == "stosb":
             lines.append("    { mem_w8(mem, ctx->edi, uint8_t(ctx->eax)); ctx->edi += ctx->df ? uint32_t(-1) : 1u; }")
             lifted += 1
-        elif mnem == "movsd" and len(ops) == 0:
+        elif mnem == "movsd":
             lines.append("    { uint32_t d = ctx->df ? uint32_t(-4) : 4u; mem_w32(mem, ctx->edi, mem_r32(mem, ctx->esi)); ctx->esi += d; ctx->edi += d; }")
             lifted += 1
         elif mnem == "movsb":
@@ -1780,6 +1780,8 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
                 "int32_t(mem_r32(mem, uint32_t(ctx->ebp - 0x39ec))), mem_r32(mem, uint32_t(ctx->ebx + 0x8)));"
             )
             out_lines.append("    goto L_004a5359;")
+        if fn_va == 0x00531bc4 and ilines_i and "push32(ctx, mem, 0x00534ec7u); call_recomp(&sub_00418520" in ilines_i[0]:
+            out_lines.append("    { PortableTvCameraGuard portable_tv_cam_guard(mem);")
         if fn_va == 0x00465b10 and ilines_i and "call_recomp(&sub_005620c0" in ilines_i[0]:
             out_lines.append("    ctx->esp = uint32_t(ctx->esp - ctx->eax);")
             out_lines.extend(ilines_i[1:])
@@ -1804,6 +1806,8 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
             out_lines.extend(ilines_i[1:])
         else:
             out_lines.extend(ilines_i)
+        if fn_va == 0x00531bc4 and ilines_i and "push32(ctx, mem, 0x00535068u); call_recomp(&sub_00406250" in ilines_i[0]:
+            out_lines.append("    }")
     out_lines.append("}")
     if fn_va == 0x0045a600:
         out_lines.append("")
