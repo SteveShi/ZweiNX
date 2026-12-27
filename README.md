@@ -7,7 +7,7 @@ Static recompilation and native Nintendo Switch (Gen 1) port project for **Zwei:
 ## Scope
 
 - Target hardware: Nintendo Switch (Tegra X1, AArch64, Horizon OS full-RAM title mode via `.nsp` / `.nro`).
-- Architecture: Offline x86-32 to C++20 static recompilation (3,363 functions, 99.99% coverage), 512 MiB 32-bit guest linear arena (`0x00400000`–`0x20400000`), Win32/D3D9/DInput8/DSound HLE shims, thin RHI (desktop OpenGL 3.3 Core / Switch `deko3d` + `uam`), `SDL2`, and `libjpeg-turbo`.
+- Architecture: Offline x86-32 to C++20 static recompilation (3,363 functions, 99.99% coverage), 1024 MiB 32-bit guest linear arena (`0x00400000`–`0x40400000`), Win32/D3D9/DInput8/DSound HLE shims, thin RHI (desktop OpenGL 3.3 Core / Switch `deko3d` + `uam`), `SDL2`, and `libjpeg-turbo`.
 - Assets: Users supply their own legal GOG copy of *Zwei: The Ilvard Insurrection*. This repository contains zero copyrighted game assets, binaries, or console keys.
 
 ## Repository Layout
@@ -22,9 +22,11 @@ Static recompilation and native Nintendo Switch (Gen 1) port project for **Zwei:
 - `src/main_switch.cpp`: Nintendo Switch (`libnx`) AArch64 entry with `deko3d` backend, static recompilation boot, and Joy-Con/Pro radial deadzone input.
 - `tools/`: PE metadata extractor, 73-shader DX9 ASM to GLSL 4.50 translator, and x86-32 to C++20 static lifter (`x86_lifter.py`).
 - `nx/`: NPDM title metadata (`ZweiNX.json`) for full-RAM `.nsp` packaging.
+- `VERSION`: Single source of truth for the release version (`1.0.1`), shared by CMake, NACP metadata, and NSP packagers.
 - `scripts/build-switch.sh`: Apple `container` (`docker.io/devkitpro/devkita64:latest`) build and shader compilation pipeline.
 - `scripts/run-nxlink.sh`: Fast NRO build and TCP log streaming launcher via `nxlink`.
-- `scripts/package-nsp.sh`: Personal-use `.nsp` packager via `hacBrewPack` (mounts local game assets and external `prod.keys` read-only).
+- `scripts/package-nsp.sh`: Personal-use Base `.nsp` (`01005a5745492000`) packager via `hacBrewPack` (mounts local game assets and external `prod.keys` read-only, archives the release baseline under `build-nx/releases/v<version>/`).
+- `scripts/package-update-nsp.sh`: Personal-use lightweight Switch Update/Patch `.nsp` (`01005a5745492800`) packager using BKTR RomFS redirection (`tools/build_update_nsp.py` + `tools/hacpack-bktr.patch`).
 
 ## Build & Verify
 
@@ -56,13 +58,23 @@ Copy `ZWEI2PDX9.exe`, `data/`, `bgm/`, `wav/`, and `bin/` into `sdmc:/switch/Zwe
 ./scripts/run-nxlink.sh <switch_ip>
 ```
 
-### Personal `.nsp` Packaging
+### Personal `.nsp` Packaging (Base & Future Updates)
+
+Build the immutable Base `.nsp` (`01005a5745492000`, e.g. `v1.0.1`):
 
 ```bash
 ./scripts/package-nsp.sh "/path/to/Zwei - The Ilvard Insurrection" "/path/to/prod.keys"
 ```
 
-Produces `dist/ZweiNX_01005a5745492000.nsp` with embedded `exefs`, `control` (`icon.jpg` + `control.nacp`), `romfs` (owned game assets + compiled `.dksh` shaders), and `hactool` integrity verification.
+Produces `dist/ZweiNX_01005a5745492000_v1.0.1.nsp` with embedded `exefs`, `control` (`icon.jpg` + `control.nacp`), `romfs` (owned game assets + compiled `.dksh` shaders), `hactool` hash verification, and archives the release baseline (`ZweiNX.elf`, `exefs/`, `control/`, `base_program.header`, `base_meta.cnmt`, `manifest.json`) in `build-nx/releases/v1.0.1/`.
+
+For subsequent code updates (e.g. `1.0.2`, `1.0.3`) without re-shipping the 2+ GB RomFS, keep the `v1.0.1` Base `.nsp` and package a ~21 MB BKTR Update/Patch `.nsp` (`01005a5745492800`):
+
+```bash
+./scripts/package-update-nsp.sh 1.0.2 dist/ZweiNX_01005a5745492000_v1.0.1.nsp "/path/to/prod.keys"
+```
+
+If `.dksh` shaders also changed in a future update, pass `--game-dir "/path/to/Zwei - The Ilvard Insurrection"` to generate a file-level delta BKTR update that reuses all unchanged game assets from the Base `.nsp`.
 
 ## Author
 

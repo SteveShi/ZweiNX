@@ -7,7 +7,7 @@
 ## 工程范围
 
 - **目标平台**：Nintendo Switch 1 代（Tegra X1 / AArch64 / Horizon OS 全内存模式 `.nsp` 与 `.nro`）。
-- **核心架构**：x86-32 离线静态重编译为 C++20（3,363 函数，99.99% 指令覆盖）、512 MiB 32 位客体连续地址空间（`0x00400000`–`0x20400000`）、Win32/D3D9/DInput8/DSound HLE 兼容层、薄 RHI 双后端（桌面 OpenGL 3.3 Core / Switch `deko3d` + `uam`）、`SDL2`、`libjpeg-turbo`。
+- **核心架构**：x86-32 离线静态重编译为 C++20（3,363 函数，99.99% 指令覆盖）、1024 MiB 32 位客体连续地址空间（`0x00400000`–`0x40400000`）、Win32/D3D9/DInput8/DSound HLE 兼容层、薄 RHI 双后端（桌面 OpenGL 3.3 Core / Switch `deko3d` + `uam`）、`SDL2`、`libjpeg-turbo`。
 - **资产合规**：用户自备合法拥有的 GOG 游戏本体；本仓库零版权资产、零游戏二进制、零主机密钥。
 
 ## 目录结构
@@ -22,9 +22,11 @@
 - `src/main_switch.cpp`：Nintendo Switch（`libnx`）AArch64 启动入口，集成 `deko3d`、静态重编译与手柄死区输入映射。
 - `tools/`：`ZWEI2PDX9.exe` 元数据提取器、73 段 DX9 汇编→GLSL 4.50 转译器、x86-32→C++20 静态重编译器（`x86_lifter.py`）。
 - `nx/`：全内存 `.nsp` 打包用 NPDM 元数据清单（`ZweiNX.json`）。
+- `VERSION`：版本单一事实源（`1.0.1`），供 CMake、NACP 元数据与 NSP 打包脚本共用。
 - `scripts/build-switch.sh`：Apple `container`（`docker.io/devkitpro/devkita64:latest`）一键 Switch 编译与 `.dksh` 着色器编译脚本。
 - `scripts/run-nxlink.sh`：NRO 增量编译与 `nxlink` TCP 实时日志推送脚本。
-- `scripts/package-nsp.sh`：个人自用 `.nsp` 打包脚本，调用 `hacBrewPack` 只读挂载本机游戏目录与外部 `prod.keys`。
+- `scripts/package-nsp.sh`：个人自用基础 `.nsp`（`01005a5745492000`）打包脚本，调用 `hacBrewPack` 只读挂载本机游戏目录与外部 `prod.keys`，并自动归档版本基线至 `build-nx/releases/v<version>/`。
+- `scripts/package-update-nsp.sh`：个人自用轻量级 Switch 更新/补丁 `.nsp`（`01005a5745492800`）打包脚本，基于 BKTR RomFS 重定向（`tools/build_update_nsp.py` + `tools/hacpack-bktr.patch`）。
 
 ## 编译与验收
 
@@ -56,13 +58,23 @@ cmake --build build
 ./scripts/run-nxlink.sh <Switch_IP>
 ```
 
-### 个人自用 `.nsp` 打包
+### 个人自用 `.nsp` 打包（基础包与后续更新补丁）
+
+构建不可变的基础 `.nsp`（`01005a5745492000`，例如 `v1.0.1`）：
 
 ```bash
 ./scripts/package-nsp.sh "/path/to/Zwei - The Ilvard Insurrection" "/path/to/prod.keys"
 ```
 
-打包输出 `dist/ZweiNX_01005a5745492000.nsp`，整合 `exefs`、`control`（自定义图标与 `control.nacp`）、`romfs`（本机游戏资产与 `.dksh` 着色器），附带 `hactool` 完整性校验。
+打包输出 `dist/ZweiNX_01005a5745492000_v1.0.1.nsp`，整合 `exefs`、`control`（自定义图标与 `control.nacp`）、`romfs`（本机游戏资产与 `.dksh` 着色器），通过 `hactool` 校验完整性，并将版本基线（`ZweiNX.elf`、`exefs/`、`control/`、`base_program.header`、`base_meta.cnmt`、`manifest.json`）归档至 `build-nx/releases/v1.0.1/`。
+
+后续发布代码更新（如 `1.0.2`、`1.0.3`）无需重打 2+ GB RomFS，保留 `v1.0.1` 基础 `.nsp` 即可生成约 21 MB 的 BKTR 更新/补丁 `.nsp`（`01005a5745492800`）：
+
+```bash
+./scripts/package-update-nsp.sh 1.0.2 dist/ZweiNX_01005a5745492000_v1.0.1.nsp "/path/to/prod.keys"
+```
+
+若后续更新同时修改了 `.dksh` 着色器，追加 `--game-dir "/path/to/Zwei - The Ilvard Insurrection"` 即可生成文件级增量 BKTR 补丁包，复用基础 `.nsp` 中所有未变游戏资产。
 
 ## 作者
 

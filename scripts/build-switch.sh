@@ -6,11 +6,13 @@ IMAGE="docker.io/devkitpro/devkita64:latest"
 
 DEBUG_FLAG="${ZWEINX_ENABLE_DEBUG:-OFF}"
 PROFILE_FLAG="${ZWEINX_PROFILE_RECOMP:-OFF}"
+VERSION_STR="${ZWEINX_VERSION:-$(tr -d '[:space:]' < "${ROOT_DIR}/VERSION")}"
 
 container run --rm \
-  -m 6G -c 4 \
+  -m 8G -c 4 \
   -e "ZWEINX_ENABLE_DEBUG=${DEBUG_FLAG}" \
   -e "ZWEINX_PROFILE_RECOMP=${PROFILE_FLAG}" \
+  -e "ZWEINX_VERSION=${VERSION_STR}" \
   -v "${ROOT_DIR}:/work" \
   -w /work \
   "${IMAGE}" \
@@ -26,7 +28,7 @@ container run --rm \
     cmake --build /work/build-nx -j 4
 
     mkdir -p /work/build-nx/exefs /work/build-nx/shaders /work/build-nx/nro_romfs/shaders
-    nacptool --create "Zwei: The Ilvard Insurrection" "Nihon Falcom / ZweiNX" "1.0" /work/build-nx/control.nacp --titleid=01005a5745492000
+    nacptool --create "Zwei: The Ilvard Insurrection" "Nihon Falcom / ZweiNX" "${ZWEINX_VERSION}" /work/build-nx/control.nacp --titleid=01005a5745492000
 
     uam -s vert /work/shaders/default_ui.vert -o /work/build-nx/shaders/default_ui_vsh.dksh
     uam -s frag /work/shaders/default_ui.frag -o /work/build-nx/shaders/default_ui_fsh.dksh
@@ -74,4 +76,13 @@ container run --rm \
     npdmtool /work/nx/ZweiNX.json /work/build-nx/exefs/main.npdm
 
     ls -lh /work/build-nx/ZweiNX.nro /work/build-nx/control.nacp /work/build-nx/exefs/main /work/build-nx/exefs/main.npdm
+    python3 - <<'\''PYEOF'\''
+import hashlib, os
+from pathlib import Path
+nso = Path("/work/build-nx/exefs/main").read_bytes()
+bid = nso[0x40:0x60].rstrip(b"\x00").hex().upper()
+ver = os.environ["ZWEINX_VERSION"]
+print(f"ZweiNX v{ver} NSO Build ID: {bid}")
+print(f"NSO SHA256: {hashlib.sha256(nso).hexdigest()}")
+PYEOF
   '
