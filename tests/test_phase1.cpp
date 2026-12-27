@@ -250,12 +250,130 @@ void test_portable_tv_camera_guard() {
     std::cout << "[PASS] PortableTvCameraGuard saves/restores eye, lookat, W, P, V\n";
 }
 
+void test_guest_arena_capacity_and_d3d9_oom_safety() {
+    auto require = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "[FAIL] " << msg << "\n";
+            std::abort();
+        }
+    };
+
+    struct CountingBackend final : public zweinx::rhi::Backend {
+        bool fail_next_tex = false;
+        uint32_t live_bufs = 0;
+        uint32_t live_texs = 0;
+        uint32_t next_id = 1;
+        bool init(uint32_t, uint32_t) override { return true; }
+        void shutdown() override {}
+        void begin_frame() override {}
+        void end_frame_and_present() override {}
+        void set_viewport(const zweinx::rhi::Viewport&) override {}
+        void clear(uint32_t, uint32_t, float, uint8_t) override {}
+        zweinx::rhi::BufferHandle create_buffer(size_t, bool, bool) override { ++live_bufs; return next_id++; }
+        void update_buffer(zweinx::rhi::BufferHandle, size_t, const void*, size_t) override {}
+        void destroy_buffer(zweinx::rhi::BufferHandle h) override { if (h) --live_bufs; }
+        zweinx::rhi::TextureHandle create_texture(uint32_t, uint32_t, zweinx::rhi::TextureFormat, bool) override {
+            if (fail_next_tex) return 0;
+            ++live_texs;
+            return next_id++;
+        }
+        void update_texture(zweinx::rhi::TextureHandle, const void*, size_t) override {}
+        void destroy_texture(zweinx::rhi::TextureHandle h) override { if (h) --live_texs; }
+        void set_render_target(zweinx::rhi::TextureHandle, zweinx::rhi::TextureHandle) override {}
+        zweinx::rhi::ShaderHandle load_shader_pair(uint32_t, uint32_t) override { return 1; }
+        void bind_shaders(zweinx::rhi::ShaderHandle) override {}
+        void set_vs_constants(uint32_t, const float*, uint32_t) override {}
+        void set_ps_constants(uint32_t, const float*, uint32_t) override {}
+        void set_blend_state(const zweinx::rhi::BlendState&) override {}
+        void set_depth_state(const zweinx::rhi::DepthState&) override {}
+        void set_cull_mode(uint8_t, bool) override {}
+        void bind_texture(uint32_t, zweinx::rhi::TextureHandle) override {}
+        void draw_indexed(zweinx::rhi::PrimitiveTopology, zweinx::rhi::BufferHandle, uint32_t,
+                          zweinx::rhi::BufferHandle, uint32_t, uint32_t, int32_t,
+                          zweinx::rhi::VertexLayout, bool) override {}
+    };
+
+    zweinx::runtime::GuestArena arena;
+
+    // 1. Arena must accommodate >500 MiB contiguous guest heap (EV_3_20_LoseBoss3_4 + session cache headroom).
+    const uint32_t big_va = arena.guest_heap_alloc(512u * 1024u * 1024u, 4096u);
+    require(big_va != 0u && arena.in_bounds(big_va, 512u * 1024u * 1024u),
+            "GuestArena must support >= 512 MiB guest heap allocation");
+    require(arena.guest_heap_free(big_va), "GuestArena must free 512 MiB block cleanly");
+
+    // 2. D3D9Hle CreateVertexBuffer / CreateIndexBuffer / CreateTexture must return error HRESULT on OOM.
+    CountingBackend rhi;
+    zweinx::runtime::Vfs vfs;
+    zweinx::hle::D3D9Hle d3d9(arena, &rhi);
+    zweinx::hle::Win32Hle win32(arena, vfs, d3d9);
+    uint8_t* mem = arena.ptr(zweinx::runtime::GuestArena::kArenaBase);
+
+    zweinx::runtime::GuestCtx ctx{};
+    ctx.esp = zweinx::runtime::GuestArena::kStackTop - 0x400u;
+
+    auto call_com = [&](uint32_t obj_va, uint32_t slot, std::initializer_list<uint32_t> args) -> uint32_t {
+        const uint32_t vtbl = zweinx::runtime::mem_r32(mem, obj_va);
+        const uint32_t fn_va = zweinx::runtime::mem_r32(mem, vtbl + slot * 4u);
+        std::vector<uint32_t> a(args);
+        for (auto it = a.rbegin(); it != a.rend(); ++it) {
+            zweinx::runtime::push32(&ctx, mem, *it);
+        }
+        zweinx::runtime::push32(&ctx, mem, obj_va);
+        zweinx::runtime::push32(&ctx, mem, 0x00401000u);
+        win32.dispatch_indirect(ctx, fn_va);
+        return ctx.eax;
+    };
+
+    const uint32_t d3d_va = d3d9.create_d3d9(32u);
+    require(d3d_va != 0u, "Direct3DCreate9 failed");
+    const uint32_t pp_va = arena.guest_heap_alloc(64u, 16u);
+    const uint32_t out_va = arena.guest_heap_alloc(16u, 16u);
+    zweinx::runtime::mem_w32(mem, pp_va + 0u, 1280u);
+    zweinx::runtime::mem_w32(mem, pp_va + 4u, 720u);
+    require(call_com(d3d_va, 16u, {0u, 1u, 0u, 0u, pp_va, out_va}) == 0u, "CreateDevice failed");
+    const uint32_t dev_va = zweinx::runtime::mem_r32(mem, out_va);
+    require(dev_va != 0u, "CreateDevice returned null device");
+
+    const uint32_t base_bufs = rhi.live_bufs;
+
+    // Drain GuestArena down to < 64 KiB free so 16-byte COM alloc succeeds while 256 KiB VB/IB staging fails.
+    std::vector<uint32_t> drain;
+    for (uint32_t chunk = 64u * 1024u * 1024u; chunk >= 64u * 1024u; chunk >>= 1) {
+        while (uint32_t v = arena.guest_heap_alloc(chunk, 16u)) {
+            drain.push_back(v);
+        }
+    }
+
+    zweinx::runtime::mem_w32(mem, out_va, 0xdeadbeefu);
+    const uint32_t vb_hr = call_com(dev_va, 26u, {256u * 1024u, 0u, 0u, 0u, out_va, 0u});
+    require(vb_hr == 0x8007000Eu, "CreateVertexBuffer must return E_OUTOFMEMORY when staging_va alloc fails");
+    require(zweinx::runtime::mem_r32(mem, out_va) == 0u, "CreateVertexBuffer must null out ppVertexBuffer on OOM");
+    require(rhi.live_bufs == base_bufs, "CreateVertexBuffer must not leak RHI buffer on OOM");
+
+    zweinx::runtime::mem_w32(mem, out_va, 0xdeadbeefu);
+    const uint32_t ib_hr = call_com(dev_va, 27u, {256u * 1024u, 0u, 101u, 0u, out_va, 0u});
+    require(ib_hr == 0x8007000Eu, "CreateIndexBuffer must return E_OUTOFMEMORY when staging_va alloc fails");
+    require(zweinx::runtime::mem_r32(mem, out_va) == 0u, "CreateIndexBuffer must null out ppIndexBuffer on OOM");
+    require(rhi.live_bufs == base_bufs, "CreateIndexBuffer must not leak RHI buffer on OOM");
+
+    for (uint32_t v : drain) arena.guest_heap_free(v);
+
+    rhi.fail_next_tex = true;
+    zweinx::runtime::mem_w32(mem, out_va, 0xdeadbeefu);
+    const uint32_t tex_hr = call_com(dev_va, 23u, {128u, 128u, 1u, 0u, 21u, 0u, out_va, 0u});
+    require(tex_hr == 0x8876017Cu, "CreateTexture must return D3DERR_OUTOFVIDEOMEMORY when RHI texture fails");
+    require(zweinx::runtime::mem_r32(mem, out_va) == 0u, "CreateTexture must null out ppTexture on RHI OOM");
+
+    std::cout << "[PASS] GuestArena >=512 MiB capacity + D3D9Hle OOM error propagation verified\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     test_exec_unpack_synthetic_bitexact();
     test_fast_sub_0040f790_entity_filter();
     test_portable_tv_camera_guard();
+    test_guest_arena_capacity_and_d3d9_oom_safety();
 
     if (argc < 2) {
         std::cerr << "Usage: " << argv[0] << " <path-to-Zwei-The-Ilvard-Insurrection>\n";
@@ -491,6 +609,48 @@ int main(int argc, char** argv) {
         }
         assert(call_com(dup_va, 2, {}) == 0u);
         std::cout << "[PASS] DirectSound float32 + DuplicateSoundBuffer refcount + SetFrequency(0)\n";
+
+        // Verify VirtualAlloc(MEM_RESERVE) + VirtualAlloc(addr, MEM_COMMIT) commits in-place without leaking.
+        auto require = [](bool cond, const char* msg) {
+            if (!cond) {
+                std::cerr << "[FAIL] " << msg << "\n";
+                std::abort();
+            }
+        };
+        uint32_t va_iat = 0, vf_iat = 0;
+        for (const auto& imp : arena.imports()) {
+            if (imp.func_name == "VirtualAlloc") va_iat = imp.iat_va;
+            else if (imp.func_name == "VirtualFree") vf_iat = imp.iat_va;
+        }
+        require(va_iat != 0 && vf_iat != 0, "VirtualAlloc/VirtualFree IAT entries missing");
+        const uint32_t used_before = arena.heap_used_bytes();
+        zweinx::runtime::push32(&ctx, mem, 0x04u);   // PAGE_READWRITE
+        zweinx::runtime::push32(&ctx, mem, 0x2000u); // MEM_RESERVE
+        zweinx::runtime::push32(&ctx, mem, 0x10000u);// 64 KiB
+        zweinx::runtime::push32(&ctx, mem, 0u);
+        zweinx::runtime::push32(&ctx, mem, 0x00401000u);
+        win32.dispatch_import(ctx, va_iat);
+        const uint32_t res_va = ctx.eax;
+        require(res_va != 0u, "VirtualAlloc(MEM_RESERVE) returned null");
+        const uint32_t used_after_reserve = arena.heap_used_bytes();
+        require(used_after_reserve >= used_before + 0x10000u, "VirtualAlloc(MEM_RESERVE) did not reserve memory");
+
+        zweinx::runtime::push32(&ctx, mem, 0x04u);   // PAGE_READWRITE
+        zweinx::runtime::push32(&ctx, mem, 0x1000u); // MEM_COMMIT
+        zweinx::runtime::push32(&ctx, mem, 0x8000u); // 32 KiB
+        zweinx::runtime::push32(&ctx, mem, res_va + 0x8000u);
+        zweinx::runtime::push32(&ctx, mem, 0x00401000u);
+        win32.dispatch_import(ctx, va_iat);
+        require(ctx.eax == res_va + 0x8000u, "VirtualAlloc(MEM_COMMIT) must return requested address in-place");
+        require(arena.heap_used_bytes() == used_after_reserve, "VirtualAlloc(MEM_COMMIT) must not leak a new block");
+
+        zweinx::runtime::push32(&ctx, mem, 0x8000u); // MEM_RELEASE
+        zweinx::runtime::push32(&ctx, mem, 0u);
+        zweinx::runtime::push32(&ctx, mem, res_va);
+        zweinx::runtime::push32(&ctx, mem, 0x00401000u);
+        win32.dispatch_import(ctx, vf_iat);
+        require(arena.heap_used_bytes() == used_before, "VirtualFree(MEM_RELEASE) did not release block");
+        std::cout << "[PASS] VirtualAlloc MEM_RESERVE + MEM_COMMIT in-place reuse\n";
     }
 
     // Verify xmm_packssdw + xmm_packuswb button packing (sub_00480650 joyGetPosEx path)

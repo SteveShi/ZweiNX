@@ -298,6 +298,7 @@ uint32_t D3D9Hle::vtable_for(ComKind kind, uint32_t slots) {
     if (it != vtables_.end()) return it->second;
 
     const uint32_t vt_va = arena_.guest_heap_alloc(slots * 4u, 16);
+    if (vt_va == 0) return 0;
     uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
     for (uint32_t i = 0; i < slots; ++i) {
         const uint32_t stub = next_stub_va_;
@@ -311,7 +312,9 @@ uint32_t D3D9Hle::vtable_for(ComKind kind, uint32_t slots) {
 
 uint32_t D3D9Hle::alloc_com_object(ComKind kind, uint32_t vtable_slots) {
     const uint32_t vt_va = vtable_for(kind, vtable_slots);
+    if (vt_va == 0) return 0;
     const uint32_t obj_va = arena_.guest_heap_alloc(16, 16);
+    if (obj_va == 0) return 0;
     uint32_t id = 0;
     if (!free_obj_ids_.empty()) {
         id = free_obj_ids_.back();
@@ -483,7 +486,7 @@ uint32_t D3D9Hle::acquire_tex_staging(uint32_t byte_size) {
     return shared_tex_staging_va_[idx];
 }
 
-void D3D9Hle::lock_rect_common(ComObject& obj, uint32_t locked_rect_va, uint32_t rect_va) {
+bool D3D9Hle::lock_rect_common(ComObject& obj, uint32_t locked_rect_va, uint32_t rect_va) {
     ComObject& target = resolve_surface_target(obj);
     const uint32_t pitch = surface_pitch(target.width, target.d3d_fmt);
     if (target.has_readback_data && target.staging_va && arena_.in_bounds(target.staging_va, target.byte_size)) {
@@ -491,8 +494,15 @@ void D3D9Hle::lock_rect_common(ComObject& obj, uint32_t locked_rect_va, uint32_t
     } else {
         target.lock_staging_va = acquire_tex_staging(target.byte_size);
     }
-    uint32_t lx = 0, ly = 0, lw = target.width, lh = target.height;
     uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
+    if (!target.lock_staging_va || !arena_.in_bounds(target.lock_staging_va, target.byte_size)) {
+        if (arena_.in_bounds(locked_rect_va, 8)) {
+            runtime::mem_w32(mem, locked_rect_va + 0, 0u);
+            runtime::mem_w32(mem, locked_rect_va + 4, 0u);
+        }
+        return false;
+    }
+    uint32_t lx = 0, ly = 0, lw = target.width, lh = target.height;
     if (rect_va != 0 && arena_.in_bounds(rect_va, 16)) {
         const int32_t l = std::clamp<int32_t>(static_cast<int32_t>(runtime::mem_r32(mem, rect_va + 0)), 0, static_cast<int32_t>(target.width));
         const int32_t t = std::clamp<int32_t>(static_cast<int32_t>(runtime::mem_r32(mem, rect_va + 4)), 0, static_cast<int32_t>(target.height));
@@ -514,6 +524,7 @@ void D3D9Hle::lock_rect_common(ComObject& obj, uint32_t locked_rect_va, uint32_t
             : (ly * pitch + lx * bytes_per_pixel(target.d3d_fmt));
         runtime::mem_w32(mem, locked_rect_va + 4, target.lock_staging_va + byte_off);
     }
+    return true;
 }
 
 void D3D9Hle::upload_texture_converted(ComObject& obj) {
@@ -835,6 +846,7 @@ uint32_t D3D9Hle::assemble_shader(const char* src, uint32_t src_len, uint32_t ou
         return 0x80004005u;
     }
     const uint32_t buf_va = alloc_com_object(ComKind::ID3DXBuffer, 8);
+    if (buf_va == 0) return 0x8007000Eu;
     ComObject& obj = *lookup_obj(buf_va);
     const uint32_t nh = fnv1a_norm_32(src, src_len);
     uint32_t matched_id = 0;
@@ -847,6 +859,10 @@ uint32_t D3D9Hle::assemble_shader(const char* src, uint32_t src_len, uint32_t ou
     obj.shader_id = matched_id ? matched_id : nh;
     obj.byte_size = 4;
     obj.staging_va = arena_.guest_heap_alloc(4, 4);
+    if (obj.staging_va == 0) {
+        release_com_object(buf_va);
+        return 0x8007000Eu;
+    }
     uint8_t* mem = arena_.ptr(runtime::GuestArena::kArenaBase);
     runtime::mem_w32(mem, obj.staging_va, obj.shader_id);
     runtime::mem_w32(mem, out_buf_ptr_va, buf_va);
@@ -1076,6 +1092,11 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             const uint32_t pool = arg_u32(arena_, ctx, 6);
             const uint32_t out_va = arg_u32(arena_, ctx, 7);
             const uint32_t tex_va = alloc_com_object(ComKind::IDirect3DTexture9, 24);
+            if (tex_va == 0) {
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                stdcall_ret(arena_, ctx, 9, 0x8007000Eu);
+                return;
+            }
             ComObject& tobj = *lookup_obj(tex_va);
             tobj.width = w;
             tobj.height = h;
@@ -1090,7 +1111,15 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             } else {
                 tobj.fmt = is_opaque_d3d_format(d3d_fmt) ? rhi::TextureFormat::RGBX8 : rhi::TextureFormat::RGBA8;
             }
-            if (rhi_ && !tobj.is_sysmem) tobj.rhi_handle = rhi_->create_texture(w, h, tobj.fmt, is_rt);
+            if (rhi_ && !tobj.is_sysmem) {
+                tobj.rhi_handle = rhi_->create_texture(w, h, tobj.fmt, is_rt);
+                if (tobj.rhi_handle == 0) {
+                    release_com_object(tex_va);
+                    if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                    stdcall_ret(arena_, ctx, 9, 0x8876017Cu);
+                    return;
+                }
+            }
             ++created_textures_;
             if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, tex_va);
             stdcall_ret(arena_, ctx, 9, 0);
@@ -1100,12 +1129,27 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             const uint32_t len = std::max(arg_u32(arena_, ctx, 1), 16u);
             const uint32_t pool = arg_u32(arena_, ctx, 4);
             const uint32_t out_va = arg_u32(arena_, ctx, 5);
-            const uint32_t vb_va = alloc_com_object(ComKind::IDirect3DVertexBuffer9, 16);
+            const uint32_t staging_va = arena_.guest_heap_alloc(len, 16);
+            const uint32_t vb_va = staging_va ? alloc_com_object(ComKind::IDirect3DVertexBuffer9, 16) : 0u;
+            if (!staging_va || !vb_va) {
+                if (staging_va) arena_.guest_heap_free(staging_va);
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                stdcall_ret(arena_, ctx, 7, 0x8007000Eu);
+                return;
+            }
             ComObject& bobj = *lookup_obj(vb_va);
             bobj.byte_size = len;
             bobj.is_sysmem = (pool == 2u);
-            bobj.staging_va = arena_.guest_heap_alloc(len, 16);
-            if (rhi_ && !bobj.is_sysmem) bobj.rhi_handle = rhi_->create_buffer(len, false, false);
+            bobj.staging_va = staging_va;
+            if (rhi_ && !bobj.is_sysmem) {
+                bobj.rhi_handle = rhi_->create_buffer(len, false, false);
+                if (bobj.rhi_handle == 0) {
+                    release_com_object(vb_va);
+                    if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                    stdcall_ret(arena_, ctx, 7, 0x8876017Cu);
+                    return;
+                }
+            }
             if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, vb_va);
             stdcall_ret(arena_, ctx, 7, 0);
             return;
@@ -1115,13 +1159,28 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             const uint32_t fmt = arg_u32(arena_, ctx, 3);
             const uint32_t pool = arg_u32(arena_, ctx, 4);
             const uint32_t out_va = arg_u32(arena_, ctx, 5);
-            const uint32_t ib_va = alloc_com_object(ComKind::IDirect3DIndexBuffer9, 16);
+            const uint32_t staging_va = arena_.guest_heap_alloc(len, 16);
+            const uint32_t ib_va = staging_va ? alloc_com_object(ComKind::IDirect3DIndexBuffer9, 16) : 0u;
+            if (!staging_va || !ib_va) {
+                if (staging_va) arena_.guest_heap_free(staging_va);
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                stdcall_ret(arena_, ctx, 7, 0x8007000Eu);
+                return;
+            }
             ComObject& bobj = *lookup_obj(ib_va);
             bobj.d3d_fmt = fmt;
             bobj.byte_size = len;
             bobj.is_sysmem = (pool == 2u);
-            bobj.staging_va = arena_.guest_heap_alloc(len, 16);
-            if (rhi_ && !bobj.is_sysmem) bobj.rhi_handle = rhi_->create_buffer(len, false, true);
+            bobj.staging_va = staging_va;
+            if (rhi_ && !bobj.is_sysmem) {
+                bobj.rhi_handle = rhi_->create_buffer(len, false, true);
+                if (bobj.rhi_handle == 0) {
+                    release_com_object(ib_va);
+                    if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                    stdcall_ret(arena_, ctx, 7, 0x8876017Cu);
+                    return;
+                }
+            }
             if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, ib_va);
             stdcall_ret(arena_, ctx, 7, 0);
             return;
@@ -1132,6 +1191,11 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             const uint32_t d3d_fmt = arg_u32(arena_, ctx, 3);
             const uint32_t out_va = arg_u32(arena_, ctx, 7);
             const uint32_t s_va = alloc_com_object(ComKind::IDirect3DSurface9, 20);
+            if (s_va == 0) {
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                stdcall_ret(arena_, ctx, 9, 0x8007000Eu);
+                return;
+            }
             ComObject& sobj = *lookup_obj(s_va);
             sobj.width = w;
             sobj.height = h;
@@ -1140,10 +1204,22 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             if (slot == 28 && rhi_) {
                 sobj.fmt = is_opaque_d3d_format(d3d_fmt) ? rhi::TextureFormat::RGBX8 : rhi::TextureFormat::RGBA8;
                 sobj.rhi_handle = rhi_->create_texture(w, h, sobj.fmt, true);
+                if (sobj.rhi_handle == 0) {
+                    release_com_object(s_va);
+                    if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                    stdcall_ret(arena_, ctx, 9, 0x8876017Cu);
+                    return;
+                }
             } else if (slot == 29 && rhi_) {
                 sobj.is_depth_surface = true;
                 sobj.fmt = rhi::TextureFormat::D24S8;
                 sobj.rhi_handle = rhi_->create_texture(w, h, rhi::TextureFormat::D24S8, true);
+                if (sobj.rhi_handle == 0) {
+                    release_com_object(s_va);
+                    if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                    stdcall_ret(arena_, ctx, 9, 0x8876017Cu);
+                    return;
+                }
             }
             if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, s_va);
             stdcall_ret(arena_, ctx, 9, 0);
@@ -1283,6 +1359,11 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             const uint32_t d3d_fmt = arg_u32(arena_, ctx, 3);
             const uint32_t out_va = arg_u32(arena_, ctx, 5);
             const uint32_t s_va = alloc_com_object(ComKind::IDirect3DSurface9, 20);
+            if (s_va == 0) {
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                stdcall_ret(arena_, ctx, 7, 0x8007000Eu);
+                return;
+            }
             ComObject& sobj = *lookup_obj(s_va);
             sobj.width = w;
             sobj.height = h;
@@ -1904,7 +1985,7 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             const uint32_t out_va = arg_u32(arena_, ctx, 2);
             const uint32_t d_va = alloc_com_object(ComKind::IDirect3DVertexDeclaration9, 8);
             if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, d_va);
-            stdcall_ret(arena_, ctx, 3, 0);
+            stdcall_ret(arena_, ctx, 3, d_va ? 0u : 0x8007000Eu);
             return;
         }
         case 87: stdcall_ret(arena_, ctx, 2, 0); return; // SetVertexDeclaration
@@ -1913,6 +1994,11 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             const uint32_t fn_va = arg_u32(arena_, ctx, 1);
             const uint32_t out_va = arg_u32(arena_, ctx, 2);
             const uint32_t sh_va = alloc_com_object(ComKind::IDirect3DVertexShader9, 8);
+            if (sh_va == 0) {
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                stdcall_ret(arena_, ctx, 3, 0x8007000Eu);
+                return;
+            }
             if (arena_.in_bounds(fn_va, 4)) lookup_obj(sh_va)->shader_id = runtime::mem_r32(mem, fn_va);
             if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, sh_va);
             stdcall_ret(arena_, ctx, 3, 0);
@@ -1975,6 +2061,11 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             const uint32_t fn_va = arg_u32(arena_, ctx, 1);
             const uint32_t out_va = arg_u32(arena_, ctx, 2);
             const uint32_t sh_va = alloc_com_object(ComKind::IDirect3DPixelShader9, 8);
+            if (sh_va == 0) {
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                stdcall_ret(arena_, ctx, 3, 0x8007000Eu);
+                return;
+            }
             if (arena_.in_bounds(fn_va, 4)) lookup_obj(sh_va)->shader_id = runtime::mem_r32(mem, fn_va);
             if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, sh_va);
             stdcall_ret(arena_, ctx, 3, 0);
@@ -2039,9 +2130,14 @@ void D3D9Hle::handle_texture(runtime::GuestCtx& ctx, ComObject& obj, uint32_t sl
         case 18: { // GetSurfaceLevel(this, Level, ppSurfaceLevel)
             const uint32_t out_va = arg_u32(arena_, ctx, 2);
             const uint32_t parent_va = obj.guest_va;
-            ++obj.ref_count;
             const uint32_t w = obj.width, h = obj.height, fmt = obj.d3d_fmt, bsz = obj.byte_size, rh = obj.rhi_handle;
             const uint32_t s_va = alloc_com_object(ComKind::IDirect3DSurface9, 20);
+            if (s_va == 0) {
+                if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                stdcall_ret(arena_, ctx, 3, 0x8007000Eu);
+                return;
+            }
+            if (ComObject* p = lookup_obj(parent_va)) ++p->ref_count;
             ComObject& sobj = *lookup_obj(s_va);
             sobj.parent_tex_va = parent_va;
             sobj.width = w;
@@ -2054,8 +2150,8 @@ void D3D9Hle::handle_texture(runtime::GuestCtx& ctx, ComObject& obj, uint32_t sl
             return;
         }
         case 19: { // LockRect(this, Level, pLockedRect, pRect, Flags)
-            lock_rect_common(obj, arg_u32(arena_, ctx, 2), arg_u32(arena_, ctx, 3));
-            stdcall_ret(arena_, ctx, 5, 0);
+            const bool ok = lock_rect_common(obj, arg_u32(arena_, ctx, 2), arg_u32(arena_, ctx, 3));
+            stdcall_ret(arena_, ctx, 5, ok ? 0u : 0x8007000Eu);
             return;
         }
         case 20: { // UnlockRect(this, Level)
@@ -2090,8 +2186,8 @@ void D3D9Hle::handle_surface(runtime::GuestCtx& ctx, ComObject& obj, uint32_t sl
             return;
         }
         case 13: { // LockRect(this, pLockedRect, pRect, Flags)
-            lock_rect_common(obj, arg_u32(arena_, ctx, 1), arg_u32(arena_, ctx, 2));
-            stdcall_ret(arena_, ctx, 4, 0);
+            const bool ok = lock_rect_common(obj, arg_u32(arena_, ctx, 1), arg_u32(arena_, ctx, 2));
+            stdcall_ret(arena_, ctx, 4, ok ? 0u : 0x8007000Eu);
             return;
         }
         case 14: // UnlockRect(this)

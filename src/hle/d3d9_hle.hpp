@@ -15,8 +15,8 @@ namespace zweinx::hle {
 
 class D3D9Hle {
 public:
-    static constexpr uint32_t kComStubBase = 0x1FF00000u;
-    static constexpr uint32_t kComStubEnd = 0x1FF80000u;
+    static constexpr uint32_t kComStubBase = 0x3FF00000u;
+    static constexpr uint32_t kComStubEnd = 0x3FF80000u;
 
     D3D9Hle(runtime::GuestArena& arena, rhi::Backend* rhi_backend);
 
@@ -101,7 +101,7 @@ private:
     uint32_t release_com_object(uint32_t va);
     uint32_t vtable_for(ComKind kind, uint32_t slots);
     uint32_t acquire_tex_staging(uint32_t byte_size);
-    void lock_rect_common(ComObject& obj, uint32_t locked_rect_va, uint32_t rect_va);
+    bool lock_rect_common(ComObject& obj, uint32_t locked_rect_va, uint32_t rect_va);
     void fill_device_caps(uint32_t pcaps);
     void upload_texture_converted(ComObject& obj);
     void sync_ff_ps_constants();

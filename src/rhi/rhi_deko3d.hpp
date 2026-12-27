@@ -142,6 +142,8 @@ private:
     void wait_slot(uint32_t slot);
     void on_slot_complete(uint32_t slot);
     void wait_all_idle();
+    void retire_or_free(const RetiredResource& r);
+    void reclaim_gpu_resources();
     uint32_t ring_alloc(size_t size);
     void upload_texture_to_image(const DkTex& tex, const void* data, size_t size);
     void flush_upload_batch();

@@ -255,6 +255,7 @@ uint32_t Win32Hle::alloc_aux_com(AuxComKind kind, uint32_t vtable_slots) {
         vt_va = it->second;
     } else {
         vt_va = arena_.guest_heap_alloc(vtable_slots * 4u, 16);
+        if (vt_va == 0) return 0;
         for (uint32_t i = 0; i < vtable_slots; ++i) {
             const uint32_t stub = next_aux_stub_va_;
             next_aux_stub_va_ += 4u;
@@ -264,6 +265,7 @@ uint32_t Win32Hle::alloc_aux_com(AuxComKind kind, uint32_t vtable_slots) {
         aux_vtables_[key] = vt_va;
     }
     const uint32_t obj_va = arena_.guest_heap_alloc(16, 16);
+    if (obj_va == 0) return 0;
     runtime::mem_w32(mem, obj_va, vt_va);
     AuxComObj obj{};
     obj.kind = kind;
@@ -556,7 +558,16 @@ void Win32Hle::bind_imports_from_arena() {
             });
         } else if (fname == "VirtualAlloc") {
             bind([this](runtime::GuestCtx& ctx) {
+                const uint32_t addr = read_arg(ctx, 0);
                 const uint32_t bytes = std::max(read_arg(ctx, 1), 4096u);
+                const uint32_t alloc_type = read_arg(ctx, 2);
+                // Commit inside a previously reserved region without leaking a duplicate arena block.
+                if (addr != 0u && (alloc_type & 0x1000u) != 0u && (alloc_type & 0x2000u) == 0u) {
+                    const uint32_t va = arena_.in_bounds(addr, bytes) ? addr : 0u;
+                    if (va) std::memset(arena_.ptr(va), 0, bytes);
+                    ret_stdcall(ctx, 4, va);
+                    return;
+                }
                 const uint32_t va = arena_.guest_heap_alloc(bytes, 4096);
                 if (va) std::memset(arena_.ptr(va), 0, bytes);
                 ret_stdcall(ctx, 4, va);
@@ -1340,7 +1351,7 @@ void Win32Hle::bind_imports_from_arena() {
                 const uint32_t out_va = read_arg(ctx, 2);
                 const uint32_t pidl = arena_.guest_heap_alloc(16, 16);
                 if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(arena_.ptr(runtime::GuestArena::kArenaBase), out_va, pidl);
-                ret_stdcall(ctx, 3, 0);
+                ret_stdcall(ctx, 3, pidl ? 0u : 0x8007000Eu);
             });
         } else if (fname == "SHGetPathFromIDListA") {
             bind([this](runtime::GuestCtx& ctx) {
@@ -1711,11 +1722,18 @@ bool Win32Hle::dispatch_aux_com_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
                         }
                     }
                 }
-                const uint32_t sb_va = alloc_aux_com(AuxComKind::IDirectSoundBuffer, 24);
+                const uint32_t buf_va = arena_.guest_heap_alloc(bsz, 16);
+                const uint32_t sb_va = buf_va ? alloc_aux_com(AuxComKind::IDirectSoundBuffer, 24) : 0u;
+                if (!buf_va || !sb_va) {
+                    if (buf_va) arena_.guest_heap_free(buf_va);
+                    if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                    ret_stdcall(ctx, 4, 0x8007000Eu);
+                    return true;
+                }
                 auto& sb = aux_objects_[sb_va];
                 sb.buf_size = bsz;
-                sb.buf_va = arena_.guest_heap_alloc(bsz, 16);
-                if (sb.buf_va) dsound_buf_refs_[sb.buf_va] = 1u;
+                sb.buf_va = buf_va;
+                dsound_buf_refs_[sb.buf_va] = 1u;
                 sb.sample_rate = rate;
                 sb.channels = ch;
                 sb.bits = bits;
@@ -1740,6 +1758,11 @@ bool Win32Hle::dispatch_aux_com_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
                     has_orig = true;
                 }
                 const uint32_t dup_va = alloc_aux_com(AuxComKind::IDirectSoundBuffer, 24);
+                if (dup_va == 0) {
+                    if (arena_.in_bounds(out_va, 4)) runtime::mem_w32(mem, out_va, 0u);
+                    ret_stdcall(ctx, 3, 0x8007000Eu);
+                    return true;
+                }
                 if (has_orig) {
                     auto& dst = aux_objects_[dup_va];
                     dst.buf_va = src_copy.buf_va;

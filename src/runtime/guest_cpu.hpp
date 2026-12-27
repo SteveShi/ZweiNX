@@ -51,7 +51,7 @@ struct GuestCtx {
     bool df = false;
 
     uint32_t fs_seh = 0xffffffffu;
-    uint32_t fs_base = 0x07ef0000u;
+    uint32_t fs_base = GuestArena::kTebBase;
 
     bool halted = false;
     uint32_t exit_code = 0;

@@ -510,7 +510,7 @@ int main(int, char**) {
     const Result romfs_rc = romfsInit();
     trace_stage(2, "romfsInit rc=0x%08X", static_cast<unsigned int>(romfs_rc));
 
-    if (total_mem > 0 && total_mem < 768ull * 1024ull * 1024ull) {
+    if (total_mem > 0 && total_mem < 1536ull * 1024ull * 1024ull) {
         char msg[320];
         std::snprintf(msg, sizeof(msg),
                       "Insufficient RAM (%llu MiB, appletType=%d).\n"
@@ -561,7 +561,8 @@ int main(int, char**) {
         auto exe_path = vfs.resolve("ZWEI2PDX9.exe");
         trace_stage(4, "Resolved exe=%s", exe_path ? exe_path->c_str() : "NONE");
 
-        trace_stage(5, "Allocating 512 MiB GuestArena...");
+        trace_stage(5, "Allocating %u MiB GuestArena...",
+                    zweinx::runtime::GuestArena::kArenaSize / (1024u * 1024u));
         auto arena = std::make_unique<zweinx::runtime::GuestArena>();
 
         std::string err;
@@ -794,15 +795,15 @@ int main(int, char**) {
         deko->shutdown();
         trace_stage(12, "Deko3dBackend shutdown complete");
 
-#ifdef ZWEINX_ENABLE_DEBUG
+        const uint32_t heap_used_mb = arena->heap_used_bytes() / (1024u * 1024u);
         char summary[512];
         std::snprintf(summary, sizeof(summary),
                       "ZWEI2PDX9 exited.\n"
-                      "Halted=%d exit=0x%X | VFS=%zu | ShadersOK=%d | TexPool=%u MiB\n"
+                      "Halted=%d exit=0x%X | VFS=%zu | ShadersOK=%d | Heap=%u MiB | TexPool=%u MiB\n"
                       "IAT=%llu | Presents=%u | Draws=%u | Textures=%u\n"
                       "UnhandledIAT=%zu | MissedIndirect=%zu | UnhandledD3D9=%zu",
                       ctx.halted ? 1 : 0, ctx.exit_code, vfs.indexed_file_count(),
-                      shaders_ok ? 1 : 0, tex_used_mb,
+                      shaders_ok ? 1 : 0, heap_used_mb, tex_used_mb,
                       static_cast<unsigned long long>(win32->import_call_count()),
                       d3d9->present_count(), d3d9->draw_call_count(), d3d9->created_textures(),
                       win32->unhandled_imports().size(),
@@ -812,10 +813,6 @@ int main(int, char**) {
         if (appletMainLoop() && (d3d9->present_count() == 0 || ctx.exit_code != 0)) {
             show_error_console(summary);
         }
-#else
-        (void)shaders_ok;
-        (void)tex_used_mb;
-#endif
 #else
         show_error_console("Built without extracted/recomp chunks. Run tools/x86_lifter.py first.");
 #endif

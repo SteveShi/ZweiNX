@@ -32,12 +32,12 @@ struct InputSnapshot {
 
 class Win32Hle final : public runtime::HleDispatcher {
 public:
-    static constexpr uint32_t kPacksStubBase = 0x1FF80000u;
-    static constexpr uint32_t kKernel32StubBase = 0x1FF88000u;
-    static constexpr uint32_t kIatStubBase = 0x1FF90000u;
-    static constexpr uint32_t kIatStubEnd = 0x1FFA0000u;
-    static constexpr uint32_t kAuxComStubBase = 0x1FFA0000u;
-    static constexpr uint32_t kAuxComStubEnd = 0x1FFE0000u;
+    static constexpr uint32_t kPacksStubBase = 0x3FF80000u;
+    static constexpr uint32_t kKernel32StubBase = 0x3FF88000u;
+    static constexpr uint32_t kIatStubBase = 0x3FF90000u;
+    static constexpr uint32_t kIatStubEnd = 0x3FFA0000u;
+    static constexpr uint32_t kAuxComStubBase = 0x3FFA0000u;
+    static constexpr uint32_t kAuxComStubEnd = 0x3FFE0000u;
 
     Win32Hle(runtime::GuestArena& arena, runtime::Vfs& vfs, D3D9Hle& d3d9);
     ~Win32Hle() override;

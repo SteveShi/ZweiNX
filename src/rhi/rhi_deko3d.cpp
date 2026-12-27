@@ -318,6 +318,34 @@ void Deko3dBackend::wait_all_idle() {
     ++epoch_;
 }
 
+void Deko3dBackend::retire_or_free(const RetiredResource& r) {
+    if (in_frame_) {
+        retire_queues_[frame_slot_].push_back(r);
+        return;
+    }
+    // Between frames, frame_slot_ points to the next slot; defer behind the still-in-flight previous slot.
+    const uint32_t prev_slot = (frame_slot_ + kMaxInFlight - 1u) % kMaxInFlight;
+    if (frame_submitted_[prev_slot]) {
+        retire_queues_[prev_slot].push_back(r);
+        return;
+    }
+    if (r.is_tex) {
+        tex_pool_.free(r.off0, r.sz0);
+        if (r.sz1 > 0) tex_pool_.free(r.off1, r.sz1);
+        if (r.desc_slot > 0) free_desc_slots_.push_back(r.desc_slot);
+    } else {
+        data_pool_.free(r.off0, r.sz0);
+    }
+}
+
+void Deko3dBackend::reclaim_gpu_resources() {
+    if (in_frame_) {
+        flush_cmdbuf_mid_frame();
+    } else {
+        wait_all_idle();
+    }
+}
+
 void Deko3dBackend::set_output_resolution(uint32_t out_w, uint32_t out_h) {
     if (out_w == 0 || out_h == 0) return;
     pending_out_w_ = out_w;
@@ -494,8 +522,11 @@ void Deko3dBackend::upload_texture_to_image(const DkTex& tex, const void* data, 
         view.setMipLevels(0u, 1u);
         const DkCopyBuf src{staging_memblocks_[frame_slot_].getGpuAddr() + off, 0, 0};
         cur_cmdbuf().copyBufferToImage(src, view, DkImageRect{0, 0, 0, tex.width, tex.height, 1});
-        emit_hw_mips(cur_cmdbuf());
-        cur_cmdbuf().barrier(DkBarrier_None, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        if (eff_mips > 1u) {
+            emit_hw_mips(cur_cmdbuf());
+        } else {
+            cur_cmdbuf().barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+        }
         return;
     }
 
@@ -1203,7 +1234,7 @@ BufferHandle Deko3dBackend::create_buffer(size_t size, bool dynamic, bool is_ind
     }
     uint32_t off = data_pool_.alloc(static_cast<uint32_t>(size), 256u);
     if (off == UINT32_MAX) {
-        wait_all_idle();
+        reclaim_gpu_resources();
         off = data_pool_.alloc(static_cast<uint32_t>(size), 256u);
         if (off == UINT32_MAX) return 0;
     }
@@ -1309,7 +1340,7 @@ void Deko3dBackend::destroy_buffer(BufferHandle h) {
         r.is_tex = false;
         r.off0 = b.offset;
         r.sz0 = static_cast<uint32_t>(b.size);
-        retire_queues_[frame_slot_].push_back(r);
+        retire_or_free(r);
     }
     b.shadow.clear();
     b.shadow.shrink_to_fit();
@@ -1342,7 +1373,7 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
         const uint32_t dsz = static_cast<uint32_t>(dlayout.getSize());
         uint32_t doff = tex_pool_.alloc(dsz, dalign);
         if (doff == UINT32_MAX) {
-            wait_all_idle();
+            reclaim_gpu_resources();
             doff = tex_pool_.alloc(dsz, dalign);
             if (doff == UINT32_MAX) return 0;
         }
@@ -1369,7 +1400,7 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
             const uint32_t sdsz = static_cast<uint32_t>(sdlayout.getSize());
             uint32_t sdoff = tex_pool_.alloc(sdsz, sdalign);
             if (sdoff == UINT32_MAX) {
-                wait_all_idle();
+                reclaim_gpu_resources();
                 sdoff = tex_pool_.alloc(sdsz, sdalign);
             }
             if (sdoff != UINT32_MAX) {
@@ -1424,7 +1455,7 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
 
     uint32_t dslot = alloc_desc_slot();
     if (dslot == 0) {
-        wait_all_idle();
+        reclaim_gpu_resources();
         dslot = alloc_desc_slot();
         if (dslot == 0) return 0;
     }
@@ -1451,7 +1482,7 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
     const uint32_t sz = static_cast<uint32_t>(layout.getSize());
     uint32_t off = tex_pool_.alloc(sz, align);
     if (off == UINT32_MAX) {
-        wait_all_idle();
+        reclaim_gpu_resources();
         off = tex_pool_.alloc(sz, align);
         if (off == UINT32_MAX) {
             free_desc_slots_.push_back(dslot);
@@ -1484,7 +1515,7 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
         const uint32_t dsz = static_cast<uint32_t>(dlayout.getSize());
         uint32_t doff = tex_pool_.alloc(dsz, dalign);
         if (doff == UINT32_MAX) {
-            wait_all_idle();
+            reclaim_gpu_resources();
             doff = tex_pool_.alloc(dsz, dalign);
         }
         if (doff != UINT32_MAX) {
@@ -1507,7 +1538,7 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
             const uint32_t ssz = static_cast<uint32_t>(slayout.getSize());
             uint32_t soff = tex_pool_.alloc(ssz, salign);
             if (soff == UINT32_MAX) {
-                wait_all_idle();
+                reclaim_gpu_resources();
                 soff = tex_pool_.alloc(ssz, salign);
             }
             if (soff != UINT32_MAX) {
@@ -1528,7 +1559,7 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
                 const uint32_t sdsz = static_cast<uint32_t>(sdlayout.getSize());
                 uint32_t sdoff = tex_pool_.alloc(sdsz, sdalign);
                 if (sdoff == UINT32_MAX) {
-                    wait_all_idle();
+                    reclaim_gpu_resources();
                     sdoff = tex_pool_.alloc(sdsz, sdalign);
                 }
                 if (sdoff != UINT32_MAX) {
@@ -1707,7 +1738,7 @@ void Deko3dBackend::destroy_texture(TextureHandle h) {
     r.off1 = t.depth_off;
     r.sz1 = t.depth_size;
     r.desc_slot = t.desc_slot;
-    retire_queues_[frame_slot_].push_back(r);
+    retire_or_free(r);
     if (t.scaled_color_size > 0 || t.scaled_depth_size > 0) {
         RetiredResource rs{};
         rs.is_tex = true;
@@ -1716,7 +1747,7 @@ void Deko3dBackend::destroy_texture(TextureHandle h) {
         rs.off1 = t.scaled_depth_off;
         rs.sz1 = t.scaled_depth_size;
         rs.desc_slot = 0;
-        retire_queues_[frame_slot_].push_back(rs);
+        retire_or_free(rs);
     }
     textures_[h].alive = false;
     free_tex_handles_.push_back(h);
@@ -2158,6 +2189,11 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
         return {data_memblock_.getGpuAddr() + b.offset, static_cast<uint32_t>(b.size)};
     };
 
+    if ((vs_ubo_dirty_ || ps_ubo_dirty_) &&
+        align_up(ubo_ring_cursors_[frame_slot_], DK_UNIFORM_BUF_ALIGNMENT) + kVsUboSize + kPsUboSize > kUboRingSize) {
+        flush_cmdbuf_mid_frame();
+    }
+
     const auto [vb_addr, vb_sz] = resolve_buf(buffers_[vb], vb);
     const auto [ib_addr, ib_sz] = resolve_buf(buffers_[ib], ib);
     (void)ib_sz;
@@ -2178,9 +2214,6 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
 
     // Ring-buffered UBO slices let Maxwell overlap draw calls without per-draw pushConstants WFI stalls.
     if (vs_ubo_dirty_ || ps_ubo_dirty_) {
-        if (align_up(ubo_ring_cursors_[frame_slot_], DK_UNIFORM_BUF_ALIGNMENT) + kVsUboSize + kPsUboSize > kUboRingSize) {
-            flush_cmdbuf_mid_frame();
-        }
         auto* ubo_cpu = static_cast<uint8_t*>(ubo_ring_memblocks_[frame_slot_].getCpuAddr());
         const DkGpuAddr ubo_gpu = ubo_ring_memblocks_[frame_slot_].getGpuAddr();
         if (vs_ubo_dirty_) {

@@ -30,10 +30,10 @@ struct PeImportEntry {
 class GuestArena {
 public:
     static constexpr uint32_t kArenaBase = 0x00400000;
-    static constexpr uint32_t kArenaSize = 512u * 1024u * 1024u;
-    static constexpr uint32_t kHeapLimit = 0x1F000000;
-    static constexpr uint32_t kStackTop  = 0x1FC00000;
-    static constexpr uint32_t kTebBase   = 0x1FE00000;
+    static constexpr uint32_t kArenaSize = 1024u * 1024u * 1024u;
+    static constexpr uint32_t kHeapLimit = 0x3F000000;
+    static constexpr uint32_t kStackTop  = 0x3FC00000;
+    static constexpr uint32_t kTebBase   = 0x3FE00000;
 
     GuestArena();
 
