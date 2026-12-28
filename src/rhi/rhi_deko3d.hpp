@@ -17,12 +17,13 @@ public:
     static constexpr uint32_t kNumFramebuffers = 3;
     static constexpr uint32_t kMaxInFlight = 2;
     static constexpr uint32_t kMaxTextures = 2048;
-    static constexpr uint32_t kMaxSamplers = 64;
+    static constexpr uint32_t kMaxSamplers = 128;
 
     Deko3dBackend() = default;
     ~Deko3dBackend() override;
 
     bool init(uint32_t width, uint32_t height) override;
+    bool supports_astc() const override { return true; }
     void shutdown() override;
     void begin_frame() override;
     void end_frame_and_present() override;
@@ -35,7 +36,11 @@ public:
     void destroy_buffer(BufferHandle h) override;
 
     TextureHandle create_texture(uint32_t width, uint32_t height, TextureFormat fmt, bool render_target) override;
+    TextureHandle create_texture_mips(uint32_t width, uint32_t height, uint32_t mip_levels,
+                                      TextureFormat fmt, bool opaque_alpha) override;
     void update_texture(TextureHandle h, const void* data, size_t size) override;
+    void update_texture_mips(TextureHandle h, const void* data, size_t size,
+                             uint32_t mip_levels, bool all_pixels_opaque) override;
     bool read_texture(TextureHandle h, uint8_t* rgba_out, size_t size) override;
     void destroy_texture(TextureHandle h) override;
     void set_render_target(TextureHandle color, TextureHandle depth) override;
@@ -84,9 +89,40 @@ private:
         bool v2_alpha_scanned = false;
         bool all_v2_alpha_one = false;
         uint32_t v2_alpha_stride = 0;
+        uint64_t content_gen = 0;
         uint64_t data_used_epoch = 0;
         uint64_t used_epoch = 0;
+        std::vector<uint8_t> v2_alpha_flags;
         std::vector<uint8_t> shadow;
+    };
+
+    struct DrawV2AlphaKey {
+        uint32_t vb = 0;
+        uint32_t ib = 0;
+        uint64_t vb_gen = 0;
+        uint64_t ib_gen = 0;
+        uint32_t start_index = 0;
+        uint32_t index_count = 0;
+        int32_t base_vertex = 0;
+        uint32_t stride_and_idx32 = 0;
+
+        bool operator==(const DrawV2AlphaKey& o) const noexcept {
+            return vb == o.vb && ib == o.ib && vb_gen == o.vb_gen && ib_gen == o.ib_gen &&
+                   start_index == o.start_index && index_count == o.index_count &&
+                   base_vertex == o.base_vertex && stride_and_idx32 == o.stride_and_idx32;
+        }
+    };
+
+    struct DrawV2AlphaKeyHash {
+        size_t operator()(const DrawV2AlphaKey& k) const noexcept {
+            uint64_t h = 14695981039346656037ull;
+            auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+            mix((static_cast<uint64_t>(k.vb) << 32) | k.ib);
+            mix(k.vb_gen ^ (k.ib_gen * 0x9e3779b97f4a7c15ull));
+            mix((static_cast<uint64_t>(k.start_index) << 32) | k.index_count);
+            mix((static_cast<uint64_t>(static_cast<uint32_t>(k.base_vertex)) << 32) | k.stride_and_idx32);
+            return static_cast<size_t>(h);
+        }
     };
 
     struct DkTex {
@@ -146,7 +182,10 @@ private:
     void retire_or_free(const RetiredResource& r);
     void reclaim_gpu_resources();
     uint32_t ring_alloc(size_t size);
+    TextureHandle create_texture_impl(uint32_t width, uint32_t height, uint32_t req_mips,
+                                      TextureFormat fmt, bool render_target, bool opaque_alpha);
     void upload_texture_to_image(const DkTex& tex, const void* data, size_t size);
+    void upload_astc_mips_to_image(const DkTex& tex, const void* data, size_t size, uint32_t mip_levels);
     void flush_upload_batch();
     void bind_frame_base_state();
     void apply_active_viewport_scissor();
@@ -156,10 +195,12 @@ private:
     void active_tex_dims(const DkTex& t, uint32_t& pw, uint32_t& ph) const;
     const dk::Image& active_color_image(const DkTex& t) const;
     const dk::Image& active_depth_image(const DkTex& t) const;
-    Deko3dDrawAlphaState build_draw_alpha_state(BufferHandle vb) const;
-    bool is_opaque_draw(BufferHandle vb = 0) const;
-    bool can_disable_opaque_blend(BufferHandle vb) const;
-    void sync_bound_shaders(BufferHandle vb = 0);
+    bool compute_draw_v2_alpha_one(BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count,
+                                   uint32_t start_index, int32_t base_vertex, VertexLayout layout, bool index_32bit);
+    Deko3dDrawAlphaState build_draw_alpha_state(bool v2_alpha_one) const;
+    bool is_opaque_draw(bool v2_alpha_one = false) const;
+    bool can_disable_opaque_blend(bool v2_alpha_one) const;
+    void sync_bound_shaders(bool v2_alpha_one = false);
     void mark_all_consts_dirty();
 
     bool initialized_ = false;
@@ -249,6 +290,7 @@ private:
     dk::Shader default_fs_{};
     dk::Shader default_ui_opaque_fs_{};
     dk::Shader default_ui_fast_opaque_fs_{};
+    dk::Shader default_ui_fast_cutout_fs_{};
     dk::Shader mesh_ff_fs_{};
     dk::Shader mesh_ff_opaque_fs_{};
     dk::Shader mesh_ff_fast_opaque_fs_{};
@@ -259,6 +301,7 @@ private:
     dk::Shader quad_4uv_vs_{};
     bool default_ui_opaque_loaded_ = false;
     bool default_ui_fast_opaque_loaded_ = false;
+    bool default_ui_fast_cutout_loaded_ = false;
     bool mesh_ff_loaded_ = false;
     bool mesh_ff_opaque_loaded_ = false;
     bool mesh_ff_fast_opaque_loaded_ = false;
@@ -269,6 +312,10 @@ private:
     bool quad_4uv_loaded_ = false;
     std::array<dk::Shader, 128> loaded_shaders_{};
     std::array<bool, 128> shader_loaded_{};
+    std::array<dk::Shader, 128> loaded_shaders_opaque_{};
+    std::array<bool, 128> shader_opaque_loaded_{};
+    uint64_t next_buf_gen_ = 1;
+    std::unordered_map<DrawV2AlphaKey, bool, DrawV2AlphaKeyHash> draw_v2_alpha_cache_;
 
     PoolAllocator data_pool_{};
     PoolAllocator tex_pool_{};
@@ -300,6 +347,11 @@ private:
         uint32_t vph = 0;
         uint32_t draws = 0;
         uint32_t tris = 0;
+        uint32_t non_fast = 0;
+        uint32_t cutout = 0;
+        uint32_t zw0 = 0;
+        uint32_t custom_ps = 0;
+        uint32_t multi_tex = 0;
     };
     std::array<std::array<GpuPassMeta, kMaxGpuPasses>, kMaxInFlight> slot_passes_{};
     std::array<uint32_t, kMaxInFlight> slot_pass_count_{};

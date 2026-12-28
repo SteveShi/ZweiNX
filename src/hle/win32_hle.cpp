@@ -1515,16 +1515,22 @@ bool Win32Hle::dispatch_packs_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
         const uint32_t alpha_va = read_arg(ctx, 2);
         uint32_t ok = 0;
         if (const auto resolved = vfs_.resolve(gpath)) {
-            packs::ItiImage img;
-            if (packs::bmp_load_iti(*resolved, img, false) || packs::bmp_load_iti(*resolved, img, true)) {
-                if (rgb_va && arena_.in_bounds(rgb_va, img.rgb.size())) {
-                    // Packs.dll BMPLoad reads libjpeg JCS_RGB / raw tail directly without swapping R and B.
-                    std::memcpy(arena_.ptr(rgb_va), img.rgb.data(), img.rgb.size());
-                }
-                if (alpha_va && img.has_alpha && arena_.in_bounds(alpha_va, img.alpha_rgb.size())) {
-                    std::memcpy(arena_.ptr(alpha_va), img.alpha_rgb.data(), img.alpha_rgb.size());
-                }
+            packs::ZastTexture zast;
+            if (d3d9_.rhi_supports_astc() && rgb_va != 0u && packs::bmp_load_iti_zast(*resolved, zast)) {
+                d3d9_.register_pending_astc(rgb_va, alpha_va, std::move(zast));
                 ok = 1;
+            } else {
+                packs::ItiImage img;
+                if (packs::bmp_load_iti(*resolved, img, false) || packs::bmp_load_iti(*resolved, img, true)) {
+                    if (rgb_va && arena_.in_bounds(rgb_va, img.rgb.size())) {
+                        // Packs.dll BMPLoad reads libjpeg JCS_RGB / raw tail directly without swapping R and B.
+                        std::memcpy(arena_.ptr(rgb_va), img.rgb.data(), img.rgb.size());
+                    }
+                    if (alpha_va && img.has_alpha && arena_.in_bounds(alpha_va, img.alpha_rgb.size())) {
+                        std::memcpy(arena_.ptr(alpha_va), img.alpha_rgb.data(), img.alpha_rgb.size());
+                    }
+                    ok = 1;
+                }
             }
         }
         (void)runtime::pop32(&ctx, mem);
@@ -2497,6 +2503,22 @@ void fast_d3d9_set_stream_source(HleDispatcher* hle, uint32_t stream, uint32_t v
 }
 void fast_d3d9_draw_indexed(HleDispatcher* hle, uint32_t ptype, int32_t base_vertex, uint32_t start_index, uint32_t prim_count) {
     static_cast<hle::Win32Hle*>(hle)->d3d9().draw_indexed_fast(ptype, base_vertex, start_index, prim_count);
+}
+bool fast_d3d9_try_astc_00483050(GuestCtx* __restrict ctx, uint8_t* __restrict mem, HleDispatcher* __restrict hle) {
+    const uint32_t tex_obj_va = ctx->ecx;
+    const uint32_t w = mem_r32(mem, ctx->esp + 4u);
+    const uint32_t h = mem_r32(mem, ctx->esp + 8u);
+    const uint32_t rgb_va = mem_r32(mem, ctx->esp + 12u);
+    const uint32_t alpha_va = mem_r32(mem, ctx->esp + 16u);
+    const uint32_t mip_flag = mem_r32(mem, ctx->esp + 20u);
+    if (!static_cast<hle::Win32Hle*>(hle)->d3d9().try_create_astc_texture_00483050(
+            mem, tex_obj_va, w, h, rgb_va, alpha_va, mip_flag)) {
+        return false;
+    }
+    ctx->eax = 1u;
+    (void)pop32(ctx, mem);
+    ctx->esp += 20u;
+    return true;
 }
 
 } // namespace zweinx::runtime

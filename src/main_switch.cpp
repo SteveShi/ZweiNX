@@ -1,8 +1,10 @@
 #include "hle/d3d9_hle.hpp"
 #include "hle/win32_hle.hpp"
 #include "rhi/rhi_deko3d.hpp"
+#include "rhi/rhi_threaded.hpp"
 #include "runtime/guest_arena.hpp"
 #include "runtime/guest_cpu.hpp"
+#include "runtime/recomp_fast_draw.hpp"
 #include "runtime/recomp_profiler.hpp"
 #include "runtime/vfs.hpp"
 
@@ -162,7 +164,7 @@ void poll_switch_pad(PadState& pad, zweinx::hle::InputSnapshot& snap, zweinx::ru
     const HidAnalogStickState ls = padGetStickPos(&pad, 0);
     const HidAnalogStickState rs = padGetStickPos(&pad, 1);
     const StickOutput stick = apply_radial_deadzone(ls.x, ls.y);
-    const StickOutput rstick = apply_radial_deadzone(rs.x, rs.y, 0.25f);
+    const StickOutput rstick = apply_radial_deadzone(rs.x, rs.y, 0.20f);
 
     snap.stick_x = stick.x;
     snap.stick_y = -stick.y; // Invert Y to match WinMM/DirectInput top-negative axis.
@@ -194,15 +196,13 @@ void poll_switch_pad(PadState& pad, zweinx::hle::InputSnapshot& snap, zweinx::ru
     if (held & HidNpadButton_R) snap.buttons |= (1u << 5);    // PAD10=14 (S): Tap Food / Hold Quick Item / Menu Next Tab
     if (held & HidNpadButton_Plus) snap.buttons |= (1u << 7); // PAD06=16 (ESC): Main Menu / Pause
 
-    if (held & HidNpadButton_ZL) {
-        snap.buttons |= (1u << 8) | (1u << 9); // Camera reset behind player
-    } else if (rstick.x < -0.35f) {
-        snap.buttons |= (1u << 8); // Camera rotate left
-    } else if (rstick.x > 0.35f) {
-        snap.buttons |= (1u << 9); // Camera rotate right
-    }
+    static zweinx::runtime::SwitchCameraStickLatch s_cam_latch{};
+    snap.buttons |= s_cam_latch.update(
+        (down & HidNpadButton_StickR) != 0,
+        (held & HidNpadButton_StickR) != 0,
+        rstick.x);
 
-    if ((down & HidNpadButton_StickR) && arena != nullptr) {
+    if ((down & HidNpadButton_ZL) && arena != nullptr) {
         autofill_keyboard_gadgets(*arena);
     }
 
@@ -591,9 +591,11 @@ int main(int, char**) {
             }
         } save_guard;
 
-        auto deko = std::make_unique<zweinx::rhi::Deko3dBackend>();
-        deko->set_output_resolution(out_w, out_h);
-        auto d3d9 = std::make_unique<zweinx::hle::D3D9Hle>(*arena, deko.get());
+        auto deko_inner = std::make_unique<zweinx::rhi::Deko3dBackend>();
+        deko_inner->set_output_resolution(out_w, out_h);
+        auto* deko_raw = deko_inner.get();
+        auto rhi_threaded = std::make_unique<zweinx::rhi::ThreadedRhiBackend>(std::move(deko_inner), /*worker_core_id=*/1);
+        auto d3d9 = std::make_unique<zweinx::hle::D3D9Hle>(*arena, rhi_threaded.get());
         auto win32 = std::make_unique<zweinx::hle::Win32Hle>(*arena, vfs, *d3d9);
         win32->bind_imports_from_arena();
         win32->set_display_resolution(1920u, 1080u);
@@ -659,13 +661,15 @@ int main(int, char**) {
         const u64 clock_boot_tick = armGetSystemTick();
         const u64 tick_freq = armGetSystemTickFreq();
         int clock_settle_stage = 0;
-        win32->set_input_poll_callback([&pad, &clock_guard, deko_ptr = deko.get(), arena_ptr = arena.get(), clock_boot_tick, tick_freq, &clock_settle_stage](zweinx::hle::InputSnapshot& snap) {
+        win32->set_input_poll_callback([&pad, &clock_guard, rhi_ptr = rhi_threaded.get(), arena_ptr = arena.get(), clock_boot_tick, tick_freq, &clock_settle_stage](zweinx::hle::InputSnapshot& snap) {
             poll_switch_pad(pad, snap, arena_ptr);
             if (clock_guard.op_mode_changed.exchange(false, std::memory_order_acq_rel)) {
                 const bool docked_now = (appletGetOperationMode() == AppletOperationMode_Console);
                 const uint32_t nw = docked_now ? 1920u : 1280u;
                 const uint32_t nh = docked_now ? 1080u : 720u;
-                deko_ptr->set_output_resolution(nw, nh);
+                rhi_ptr->enqueue_custom([nw, nh](zweinx::rhi::Backend& b) {
+                    static_cast<zweinx::rhi::Deko3dBackend&>(b).set_output_resolution(nw, nh);
+                });
                 trace_stage(10, "OperationMode changed -> docked=%d out=%ux%u", docked_now ? 1 : 0, nw, nh);
             }
             if (clock_guard.reapply_requested.exchange(false, std::memory_order_acq_rel)) {
@@ -691,10 +695,16 @@ int main(int, char**) {
         constexpr uint32_t kAudioDataBytes = kAudioFrames * 4u;
         constexpr uint32_t kAudioBufBytes = 0x1000u; // libnx requires 0x1000-aligned audio buffers
         std::atomic<bool> audio_running{false};
-        std::thread audio_thread;
+        Thread audio_nx_thread{};
+        bool audio_nx_thread_started = false;
         void* audio_raw[2] = {nullptr, nullptr};
         AudioOutBuffer audio_bufs[2]{};
         bool audio_started = false;
+        struct AudioThreadArgs {
+            std::atomic<bool>* running;
+            AudioOutBuffer* bufs;
+            zweinx::runtime::DirectSoundMixer* mixer;
+        } audio_args{&audio_running, audio_bufs, &win32->audio_mixer()};
         const Result aud_rc = audoutInitialize();
         if (R_SUCCEEDED(aud_rc)) {
             audio_raw[0] = std::aligned_alloc(0x1000u, kAudioBufBytes);
@@ -710,22 +720,33 @@ int main(int, char**) {
                 audio_bufs[1].buffer_size = kAudioBufBytes;
                 audio_bufs[1].data_size = kAudioDataBytes;
                 audio_running.store(true, std::memory_order_release);
-                audio_thread = std::thread([&audio_running, &audio_bufs, mixer = &win32->audio_mixer()]() {
-                    mixer->mix_interleaved_s16(static_cast<int16_t*>(audio_bufs[0].buffer), kAudioFrames, 48000u);
-                    mixer->mix_interleaved_s16(static_cast<int16_t*>(audio_bufs[1].buffer), kAudioFrames, 48000u);
-                    audoutAppendAudioOutBuffer(&audio_bufs[0]);
-                    audoutAppendAudioOutBuffer(&audio_bufs[1]);
-                    while (audio_running.load(std::memory_order_acquire)) {
-                        AudioOutBuffer* released = nullptr;
-                        u32 released_count = 0;
-                        if (R_SUCCEEDED(audoutWaitPlayFinish(&released, &released_count, 50000000ull)) && released) {
-                            if (!audio_running.load(std::memory_order_acquire)) break;
-                            mixer->mix_interleaved_s16(static_cast<int16_t*>(released->buffer), kAudioFrames, 48000u);
-                            audoutAppendAudioOutBuffer(released);
+                const Result athr_rc = threadCreate(
+                    &audio_nx_thread,
+                    [](void* arg) {
+                        auto* a = static_cast<AudioThreadArgs*>(arg);
+                        a->mixer->mix_interleaved_s16(static_cast<int16_t*>(a->bufs[0].buffer), kAudioFrames, 48000u);
+                        a->mixer->mix_interleaved_s16(static_cast<int16_t*>(a->bufs[1].buffer), kAudioFrames, 48000u);
+                        audoutAppendAudioOutBuffer(&a->bufs[0]);
+                        audoutAppendAudioOutBuffer(&a->bufs[1]);
+                        while (a->running->load(std::memory_order_acquire)) {
+                            AudioOutBuffer* released = nullptr;
+                            u32 released_count = 0;
+                            if (R_SUCCEEDED(audoutWaitPlayFinish(&released, &released_count, 50000000ull)) && released) {
+                                if (!a->running->load(std::memory_order_acquire)) break;
+                                a->mixer->mix_interleaved_s16(static_cast<int16_t*>(released->buffer), kAudioFrames, 48000u);
+                                audoutAppendAudioOutBuffer(released);
+                            }
                         }
-                    }
-                });
-                trace_stage(8, "audout 48kHz stereo thread started");
+                    },
+                    &audio_args, nullptr, 0x40000u, 0x2Au, /*core_id=*/2);
+                if (R_SUCCEEDED(athr_rc)) {
+                    threadStart(&audio_nx_thread);
+                    audio_nx_thread_started = true;
+                    trace_stage(8, "audout 48kHz stereo thread pinned to Core 2");
+                } else {
+                    audio_running.store(false, std::memory_order_release);
+                    trace_stage(8, "audout threadCreate(Core 2) failed rc=0x%08X", static_cast<unsigned int>(athr_rc));
+                }
             } else {
                 std::free(audio_raw[0]);
                 std::free(audio_raw[1]);
@@ -750,7 +771,7 @@ int main(int, char**) {
 
         zweinx::runtime::push32(&ctx, mem, 0xdeadbeefu);
         clock_guard.apply_target_clocks("pre_ep");
-        trace_stage(9, "Entering ZWEI2PDX9 EP=0x%08X (4 MiB stack thread)", arena->entry_point_va());
+        trace_stage(9, "Entering ZWEI2PDX9 EP=0x%08X (Core 0 game | Core 1 Deko3D | Core 2 audio)", arena->entry_point_va());
         struct EpThreadArgs {
             zweinx::hle::Win32Hle* win32;
             zweinx::runtime::GuestCtx* ctx;
@@ -763,7 +784,7 @@ int main(int, char**) {
                 auto* a = static_cast<EpThreadArgs*>(arg);
                 a->win32->dispatch_indirect(*a->ctx, a->ep_va);
             },
-            &ep_args, nullptr, 0x400000u, 0x2Cu, -2);
+            &ep_args, nullptr, 0x400000u, 0x2Cu, /*core_id=*/0);
         if (R_SUCCEEDED(thr_rc)) {
             threadStart(&ep_thread);
             threadWaitForExit(&ep_thread);
@@ -773,8 +794,9 @@ int main(int, char**) {
             win32->dispatch_indirect(ctx, arena->entry_point_va());
         }
 
-        const bool shaders_ok = deko->default_shaders_loaded();
-        const uint32_t tex_used_mb = deko->tex_pool_used_bytes() / (1024u * 1024u);
+        rhi_threaded->flush();
+        const bool shaders_ok = deko_raw->default_shaders_loaded();
+        const uint32_t tex_used_mb = deko_raw->tex_pool_used_bytes() / (1024u * 1024u);
         trace_stage(11, "Returned from EP | halted=%d exit=0x%X presents=%u draws=%u tex=%u shaders=%d",
                     ctx.halted ? 1 : 0, ctx.exit_code,
                     d3d9->present_count(), d3d9->draw_call_count(), d3d9->created_textures(),
@@ -784,15 +806,16 @@ int main(int, char**) {
         if (audio_started) {
             audoutStopAudioOut();
         }
-        if (audio_thread.joinable()) {
-            audio_thread.join();
+        if (audio_nx_thread_started) {
+            threadWaitForExit(&audio_nx_thread);
+            threadClose(&audio_nx_thread);
         }
         std::free(audio_raw[0]);
         std::free(audio_raw[1]);
         if (R_SUCCEEDED(aud_rc)) {
             audoutExit();
         }
-        deko->shutdown();
+        rhi_threaded->shutdown();
         trace_stage(12, "Deko3dBackend shutdown complete");
 
         const uint32_t heap_used_mb = arena->heap_used_bytes() / (1024u * 1024u);

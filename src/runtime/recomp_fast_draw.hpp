@@ -25,6 +25,7 @@ void fast_d3d9_set_indices(HleDispatcher* hle, uint32_t ib_va);
 void fast_d3d9_set_vs(HleDispatcher* hle, uint32_t vs_va);
 void fast_d3d9_set_stream_source(HleDispatcher* hle, uint32_t stream, uint32_t vb_va, uint32_t offset, uint32_t stride);
 void fast_d3d9_draw_indexed(HleDispatcher* hle, uint32_t ptype, int32_t base_vertex, uint32_t start_index, uint32_t prim_count);
+bool fast_d3d9_try_astc_00483050(GuestCtx* __restrict ctx, uint8_t* __restrict mem, HleDispatcher* __restrict hle);
 
 // Direct COM-stack adapters replacing hot vtable dispatch_indirect sites in sub_00494d2c.
 // Caller pushed stdcall arguments (without return address); callee pops all arguments and sets eax=0.
@@ -834,5 +835,60 @@ inline void normalize_30hz_subgate_0052c201(uint8_t* __restrict mem) noexcept {
         mem_w32(mem, 0x036260e0u, 0u);
     }
 }
+
+// sub_00530220 gates manual camera rotation & reset (L_005303bc) behind the unused dev flag 0x36262a8.
+// Allow manual horizontal orbit and recenter during active gameplay while respecting cutscenes,
+// menus, dialogue, gadgets, zone transitions, and fixed-camera zones (0x2d0366c checked at 0x0053032c).
+inline bool allow_manual_camera_0053031f(uint8_t* __restrict mem) noexcept {
+    if (mem_r32(mem, 0x036262a8u) != 0u) return true;
+    return mem_r8(mem, 0x036263a0u) == 0u &&
+           mem_r32(mem, 0x036261bcu) == 0u &&
+           mem_r32(mem, 0x036261c4u) == 0u &&
+           mem_r32(mem, 0x03626370u) == 0u &&
+           mem_r32(mem, 0x0362635cu) == 0u;
+}
+
+// L_005303dd originally hardcoded slot 0 (0x34a22a4, Ragna) for camera reset.
+// Index the active party slot [0x2d03674] * 0x2490 so recenter aligns behind Alwen as well.
+inline float active_player_camera_reset_yaw_005303dd(uint8_t* __restrict mem) noexcept {
+    const uint32_t slot = mem_r32(mem, 0x02d03674u);
+    const uint32_t offset = (slot < 4u) ? (slot * 0x2490u) : 0u;
+    return -mem_rf32(mem, 0x034a22a4u + offset);
+}
+
+// Latches a brief StickR click across enough 60 Hz frames (~400 ms = 12 ticks at 30 Hz) for the
+// game's smoothed camera lerp (0.25/tick) to converge behind the player on a single press, while
+// suppressing thumb-release micro-deflections on the right stick.
+struct SwitchCameraStickLatch {
+    static constexpr uint32_t kRecenterFrames = 24u;
+    static constexpr uint32_t kReleaseGuardFrames = 8u;
+    uint32_t recenter_frames = 0u;
+    uint32_t wobble_guard_frames = 0u;
+
+    uint32_t update(bool stick_r_down, bool stick_r_held, float rstick_x) noexcept {
+        if (stick_r_down || stick_r_held) {
+            recenter_frames = kRecenterFrames;
+            wobble_guard_frames = kReleaseGuardFrames;
+            return (1u << 8) | (1u << 9);
+        }
+        if (wobble_guard_frames > 0u) {
+            --wobble_guard_frames;
+        }
+        if (recenter_frames > 0u) {
+            if (wobble_guard_frames == 0u && std::fabs(rstick_x) > 0.55f) {
+                recenter_frames = 0u;
+            } else {
+                --recenter_frames;
+                return (1u << 8) | (1u << 9);
+            }
+        }
+        if (wobble_guard_frames > 0u && std::fabs(rstick_x) <= 0.55f) {
+            return 0u;
+        }
+        if (rstick_x < -0.25f) return (1u << 8);
+        if (rstick_x > 0.25f) return (1u << 9);
+        return 0u;
+    }
+};
 
 } // namespace zweinx::runtime

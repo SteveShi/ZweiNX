@@ -1,5 +1,6 @@
 #pragma once
 
+#include "packs/packs.hpp"
 #include "rhi/rhi.hpp"
 #include "runtime/guest_arena.hpp"
 #include "runtime/guest_cpu.hpp"
@@ -44,6 +45,11 @@ public:
     void set_vs_fast(uint32_t vs_va);
     void set_stream_source_fast(uint32_t stream, uint32_t vb_va, uint32_t offset, uint32_t stride);
     void draw_indexed_fast(uint32_t ptype, int32_t base_vertex, uint32_t start_index, uint32_t prim_count);
+
+    bool rhi_supports_astc() const { return rhi_ && rhi_->supports_astc(); }
+    void register_pending_astc(uint32_t rgb_va, uint32_t alpha_va, packs::ZastTexture&& tex);
+    bool try_create_astc_texture_00483050(uint8_t* mem, uint32_t tex_obj_va, uint32_t w, uint32_t h,
+                                          uint32_t rgb_va, uint32_t alpha_va, uint32_t mip_flag);
 
     uint32_t present_count() const { return present_count_; }
     uint32_t draw_call_count() const { return draw_call_count_; }
@@ -141,6 +147,7 @@ private:
 
     uint32_t present_count_ = 0;
     uint32_t draw_call_count_ = 0;
+    [[maybe_unused]] uint32_t prev_present_draws_ = 0;
     uint32_t created_textures_ = 0;
     std::array<uint32_t, 8> bound_tex_va_{};
     std::array<std::array<uint32_t, 32>, 8> tss_{};
@@ -194,6 +201,12 @@ private:
     }};
     mutable bool wvp_dirty_ = true;
     mutable std::array<float, 16> cached_wvp_{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    struct PendingAstcTex {
+        uint32_t rgb_va = 0;
+        uint32_t alpha_va = 0;
+        packs::ZastTexture tex;
+    };
+    std::vector<PendingAstcTex> pending_astc_;
     std::set<uint32_t> unhandled_device_slots_;
 };
 

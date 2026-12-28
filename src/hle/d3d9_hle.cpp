@@ -1,4 +1,5 @@
 #include "hle/d3d9_hle.hpp"
+#include "runtime/recomp_profiler.hpp"
 #include "shaders/shader_table.hpp"
 
 #include <algorithm>
@@ -1071,6 +1072,11 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
         case 17: { // Present
             if (rhi_) rhi_->end_frame_and_present();
             ++present_count_;
+#ifdef ZWEINX_PROFILE_RECOMP
+            const uint32_t frame_draws = draw_call_count_ - prev_present_draws_;
+            prev_present_draws_ = draw_call_count_;
+            runtime::prof::on_frame_end(present_count_, frame_draws, (present_count_ % 300u) == 0u);
+#endif
             stdcall_ret(arena_, ctx, 5, 0);
             return;
         }
@@ -2389,6 +2395,94 @@ void D3D9Hle::draw_indexed_fast(uint32_t ptype, int32_t base_vertex, uint32_t st
         rhi_->draw_indexed(topo, bound_vb_, bound_vb_stride_, bound_ib_, icnt, start_index, base_vertex, layout, bound_ib_32bit_);
     }
     ++draw_call_count_;
+}
+
+void D3D9Hle::register_pending_astc(uint32_t rgb_va, uint32_t alpha_va, packs::ZastTexture&& tex) {
+    if (rgb_va == 0u) return;
+    for (auto& e : pending_astc_) {
+        if (e.rgb_va == rgb_va && e.alpha_va == alpha_va) {
+            e.tex = std::move(tex);
+            return;
+        }
+    }
+    if (pending_astc_.size() >= 16u) {
+        pending_astc_.erase(pending_astc_.begin());
+    }
+    pending_astc_.push_back(PendingAstcTex{rgb_va, alpha_va, std::move(tex)});
+}
+
+bool D3D9Hle::try_create_astc_texture_00483050(uint8_t* mem, uint32_t tex_obj_va, uint32_t w, uint32_t h,
+                                               uint32_t rgb_va, uint32_t alpha_va, uint32_t mip_flag) {
+    if (!rhi_ || !rhi_->supports_astc() || pending_astc_.empty() || rgb_va == 0u) return false;
+    if (alpha_va == 1u || alpha_va == 2u) return false;
+    if (!arena_.in_bounds(tex_obj_va, 0x20u)) return false;
+
+    size_t match_idx = pending_astc_.size();
+    for (size_t i = pending_astc_.size(); i > 0u; --i) {
+        const auto& e = pending_astc_[i - 1u];
+        if (e.rgb_va == rgb_va && e.alpha_va == alpha_va && e.tex.width == w && e.tex.height == h) {
+            match_idx = i - 1u;
+            break;
+        }
+    }
+    if (match_idx == pending_astc_.size()) return false;
+
+    packs::ZastTexture zast = std::move(pending_astc_[match_idx].tex);
+    pending_astc_.erase(pending_astc_.begin() + static_cast<std::ptrdiff_t>(match_idx));
+
+    const uint32_t dev_va = runtime::mem_r32(mem, 0x02d8b5ccu);
+    if (dev_va == 0u) return false;
+
+    if (runtime::mem_r32(mem, 0x02d8b72cu) == tex_obj_va) {
+        runtime::mem_w32(mem, 0x02d8b72cu, 1u);
+    }
+    if (runtime::mem_r32(mem, 0x02d8b730u) == tex_obj_va) {
+        runtime::mem_w32(mem, 0x02d8b730u, 1u);
+    }
+
+    const bool opaque_alpha = !zast.has_alpha || zast.all_pixels_opaque;
+    const rhi::TextureHandle rh = rhi_->create_texture_mips(
+        w, h, zast.mip_levels, rhi::TextureFormat::ASTC_4x4, opaque_alpha);
+    if (rh == 0u) return false;
+
+    rhi_->update_texture_mips(rh, zast.mip_data.data(), zast.mip_data.size(),
+                              zast.mip_levels, zast.all_pixels_opaque);
+
+    const uint32_t tex_va = alloc_com_object(ComKind::IDirect3DTexture9, 22);
+    if (tex_va == 0u) {
+        rhi_->destroy_texture(rh);
+        return false;
+    }
+    ComObject& tobj = *lookup_obj(tex_va);
+    tobj.width = w;
+    tobj.height = h;
+    tobj.d3d_fmt = (alpha_va != 0u) ? 21u : 23u;
+    tobj.fmt = rhi::TextureFormat::ASTC_4x4;
+    tobj.byte_size = static_cast<uint32_t>(zast.mip_data.size());
+    tobj.rhi_handle = rh;
+    ++created_textures_;
+
+    runtime::mem_w32(mem, tex_obj_va + 0x00u, tex_va);
+    runtime::mem_w32(mem, tex_obj_va + 0x04u, 0u);
+    runtime::mem_w32(mem, tex_obj_va + 0x08u, w);
+    runtime::mem_w32(mem, tex_obj_va + 0x0cu, h);
+    runtime::mem_w32(mem, tex_obj_va + 0x10u, 0u);
+    runtime::mem_w32(mem, tex_obj_va + 0x18u, 0u);
+    const uint32_t fmt_code = (alpha_va != 0u)
+        ? (runtime::mem_r32(mem, 0x005d8990u) * 100u + mip_flag * 10u + 2u)
+        : (mip_flag * 10u + 1u);
+    runtime::mem_w32(mem, tex_obj_va + 0x1cu, fmt_code);
+
+    uint32_t slot_idx = 0xffffffffu;
+    for (uint32_t i = 0; i < 0x640u; ++i) {
+        if (runtime::mem_r32(mem, 0x02d85060u + 4u * i) == 0u) {
+            runtime::mem_w32(mem, 0x02d85060u + 4u * i, 1u);
+            slot_idx = i;
+            break;
+        }
+    }
+    runtime::mem_w32(mem, tex_obj_va + 0x14u, slot_idx);
+    return true;
 }
 
 } // namespace zweinx::hle

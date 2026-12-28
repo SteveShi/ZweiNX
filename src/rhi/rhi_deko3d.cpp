@@ -554,6 +554,80 @@ void Deko3dBackend::upload_texture_to_image(const DkTex& tex, const void* data, 
     images_dirty_ = true;
 }
 
+void Deko3dBackend::upload_astc_mips_to_image(const DkTex& tex, const void* data, size_t size, uint32_t mip_levels) {
+    if (!initialized_ || !data || tex.width == 0 || tex.height == 0) return;
+    const uint32_t eff_mips = std::min(std::max(1u, mip_levels), tex.mip_levels);
+    const size_t expected = calc_astc4x4_mip_bytes(tex.width, tex.height, eff_mips);
+    if (expected == 0 || size < expected) return;
+
+    // Calculate aligned staging total (256-byte aligned per mip for Maxwell DMA safety).
+    size_t aligned_total = 0;
+    {
+        uint32_t lw = tex.width, lh = tex.height;
+        for (uint32_t lvl = 0; lvl < eff_mips; ++lvl) {
+            aligned_total = align_up(static_cast<uint32_t>(aligned_total), 256u) +
+                            calc_astc4x4_level_bytes(lw, lh);
+            lw = std::max(1u, lw >> 1u);
+            lh = std::max(1u, lh >> 1u);
+        }
+    }
+    if (aligned_total > kStagingPoolSize) return;
+
+    auto emit_mips = [&](dk::CmdBuf& cb, uint8_t* stg_cpu, DkGpuAddr stg_gpu, uint32_t base_off) {
+        const auto* src_bytes = static_cast<const uint8_t*>(data);
+        size_t src_pos = 0;
+        uint32_t dst_off = base_off;
+        uint32_t lw = tex.width, lh = tex.height;
+        for (uint32_t lvl = 0; lvl < eff_mips; ++lvl) {
+            const size_t lvl_bytes = calc_astc4x4_level_bytes(lw, lh);
+            dst_off = align_up(dst_off, 256u);
+            std::memcpy(stg_cpu + dst_off, src_bytes + src_pos, lvl_bytes);
+            dk::ImageView view{tex.image};
+            view.setMipLevels(static_cast<uint8_t>(lvl), 1u);
+            const DkCopyBuf src{stg_gpu + dst_off, 0, 0};
+            cb.copyBufferToImage(src, view, DkImageRect{0, 0, 0, lw, lh, 1});
+            src_pos += lvl_bytes;
+            dst_off += static_cast<uint32_t>(lvl_bytes);
+            lw = std::max(1u, lw >> 1u);
+            lh = std::max(1u, lh >> 1u);
+        }
+        cb.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    };
+
+    if (in_frame_) {
+        uint32_t off = align_up(staging_cursors_[frame_slot_], 256u);
+        if (off + aligned_total > kStagingPoolSize) {
+            flush_cmdbuf_mid_frame();
+            off = 0;
+        }
+        auto* stg_cpu = static_cast<uint8_t*>(staging_memblocks_[frame_slot_].getCpuAddr());
+        const DkGpuAddr stg_gpu = staging_memblocks_[frame_slot_].getGpuAddr();
+        emit_mips(cur_cmdbuf(), stg_cpu, stg_gpu, off);
+        staging_cursors_[frame_slot_] = off + static_cast<uint32_t>(aligned_total);
+        return;
+    }
+
+    if (!upload_batch_open_) {
+        wait_all_idle();
+        upload_cmdbuf_.clear();
+        upload_staging_cursor_ = 0;
+        upload_batch_open_ = true;
+    }
+    uint32_t stg_off = align_up(upload_staging_cursor_, 256u);
+    if (stg_off + aligned_total > kStagingPoolSize) {
+        flush_upload_batch();
+        upload_cmdbuf_.clear();
+        upload_staging_cursor_ = 0;
+        upload_batch_open_ = true;
+        stg_off = 0;
+    }
+    auto* stg_cpu = static_cast<uint8_t*>(staging_memblocks_[0].getCpuAddr());
+    const DkGpuAddr stg_gpu = staging_memblocks_[0].getGpuAddr();
+    emit_mips(upload_cmdbuf_, stg_cpu, stg_gpu, stg_off);
+    upload_staging_cursor_ = stg_off + static_cast<uint32_t>(aligned_total);
+    images_dirty_ = true;
+}
+
 void Deko3dBackend::bind_frame_base_state() {
     auto& cb = cur_cmdbuf();
     cb.bindImageDescriptorSet(desc_memblock_.getGpuAddr(), kMaxTextures);
@@ -867,7 +941,7 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
         staging_cursors_[i] = 0;
     }
 
-    // 64 samplers: bits0..1=wrapU, bits2..3=wrapV, bit4=pointFilter, bit5=noMip.
+    // 128 samplers: bits0..1=wrapU, bits2..3=wrapV, bit4=pointFilter, bit5=noMip, bit6=noAniso.
     auto map_wrap_bits = [](uint32_t bits) -> DkWrapMode {
         switch (bits & 3u) {
             case 1u: return DkWrapMode_MirroredRepeat;
@@ -883,8 +957,11 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
         const bool point_filter = (si & 16u) != 0u;
         const DkFilter flt = point_filter ? DkFilter_Nearest : DkFilter_Linear;
         const bool no_mip = (si & 32u) != 0u;
-        const Deko3dSamplerPolicy sp = compute_deko3d_sampler_policy(point_filter, no_mip);
-        s.setFilter(flt, flt, sp.linear_mip ? DkMipFilter_Linear : DkMipFilter_None);
+        const bool no_aniso = (si & 64u) != 0u;
+        const Deko3dSamplerPolicy sp = compute_deko3d_sampler_policy(point_filter, no_mip, no_aniso);
+        const DkMipFilter mflt = sp.linear_mip ? DkMipFilter_Linear
+                                               : (sp.nearest_mip ? DkMipFilter_Nearest : DkMipFilter_None);
+        s.setFilter(flt, flt, mflt);
         s.setLodBias(sp.lod_bias);
         s.setMaxAnisotropy(sp.max_anisotropy);
         s.setWrapMode(map_wrap_bits(si & 3u),
@@ -941,6 +1018,8 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
                                 load_dksh_file("sdmc:/switch/ZweiNX/shaders/default_ui_opaque_fsh.dksh", default_ui_opaque_fs_);
     default_ui_fast_opaque_loaded_ = load_dksh_file("romfs:/shaders/default_ui_fast_opaque_fsh.dksh", default_ui_fast_opaque_fs_) ||
                                      load_dksh_file("sdmc:/switch/ZweiNX/shaders/default_ui_fast_opaque_fsh.dksh", default_ui_fast_opaque_fs_);
+    default_ui_fast_cutout_loaded_ = load_dksh_file("romfs:/shaders/default_ui_fast_cutout_fsh.dksh", default_ui_fast_cutout_fs_) ||
+                                     load_dksh_file("sdmc:/switch/ZweiNX/shaders/default_ui_fast_cutout_fsh.dksh", default_ui_fast_cutout_fs_);
     mesh_ff_loaded_ = load_dksh_file("romfs:/shaders/mesh_ff_fsh.dksh", mesh_ff_fs_) ||
                       load_dksh_file("sdmc:/switch/ZweiNX/shaders/mesh_ff_fsh.dksh", mesh_ff_fs_);
     mesh_ff_opaque_loaded_ = load_dksh_file("romfs:/shaders/mesh_ff_opaque_fsh.dksh", mesh_ff_opaque_fs_) ||
@@ -966,6 +1045,8 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
     textures_.emplace_back(); // slot 0 sentinel
     free_tex_handles_.clear();
     shader_loaded_.fill(false);
+    shader_opaque_loaded_.fill(false);
+    draw_v2_alpha_cache_.clear();
 
     // Preload all 73 extracted game shaders before the first GPU submission so code_memblock_ stays coherent.
     uint32_t preloaded = 0;
@@ -979,6 +1060,15 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
             loaded_shaders_[e.id] = sh;
             shader_loaded_[e.id] = true;
             ++preloaded;
+        }
+        if (!e.is_vert && e.id < loaded_shaders_opaque_.size()) {
+            dk::Shader osh{};
+            const std::string op1 = std::string("romfs:/shaders/") + e.stem + "_opaque_fsh.dksh";
+            const std::string op2 = std::string("sdmc:/switch/ZweiNX/shaders/") + e.stem + "_opaque_fsh.dksh";
+            if (load_dksh_file(op1, osh) || load_dksh_file(op2, osh)) {
+                loaded_shaders_opaque_[e.id] = osh;
+                shader_opaque_loaded_[e.id] = true;
+            }
         }
     }
     stat_window_tick_ = armGetSystemTick();
@@ -1105,7 +1195,6 @@ void Deko3dBackend::end_frame_and_present() {
     ++s_present_log;
     ++stat_frames_;
     const bool do_log = (s_present_log <= 3u || (s_present_log % 300u) == 0u);
-    const uint32_t draws_per_f_snapshot = stat_draws_ / std::max(stat_frames_, 1u);
     if (do_log) {
         const uint64_t now_tick = armGetSystemTick();
         const double elapsed_ms = static_cast<double>(armTicksToNs(now_tick - stat_window_tick_)) * 1e-6;
@@ -1150,8 +1239,14 @@ void Deko3dBackend::end_frame_and_present() {
                         stat_cull_hist_[1] / fdiv, stat_cull_hist_[2] / fdiv, stat_cull_hist_[3] / fdiv);
             for (uint32_t p = 0; p < last_pass_count_; ++p) {
                 const auto& m = last_passes_[p];
-                std::printf(" [%u:rt=%u(%ux%u vp=%ux%u) d=%u tri=%u %.2fms]",
-                            p, m.rt, m.rw, m.rh, m.vpw, m.vph, m.draws, m.tris, last_pass_ms_[p]);
+                if (last_pass_ms_[p] >= 1.5) {
+                    std::printf(" [%u:rt=%u(%ux%u vp=%ux%u) d=%u tri=%u %.2fms(nf=%u cut=%u zw0=%u ps=%u m2=%u)]",
+                                p, m.rt, m.rw, m.rh, m.vpw, m.vph, m.draws, m.tris, last_pass_ms_[p],
+                                m.non_fast, m.cutout, m.zw0, m.custom_ps, m.multi_tex);
+                } else {
+                    std::printf(" [%u:rt=%u(%ux%u vp=%ux%u) d=%u tri=%u %.2fms]",
+                                p, m.rt, m.rw, m.rh, m.vpw, m.vph, m.draws, m.tris, last_pass_ms_[p]);
+                }
             }
             std::printf("\n");
         }
@@ -1171,7 +1266,6 @@ void Deko3dBackend::end_frame_and_present() {
         stat_wait_fence_ns_ = stat_wait_acq_ns_ = 0;
         stat_d3d9_ns_ = 0;
     }
-    zweinx::runtime::prof::on_frame_end(s_present_log, draws_per_f_snapshot, do_log);
 #endif
 }
 
@@ -1250,6 +1344,7 @@ BufferHandle Deko3dBackend::create_buffer(size_t size, bool dynamic, bool is_ind
     b.is_index = is_index;
     b.active_offset = off;
     b.active_size = size;
+    b.content_gen = ++next_buf_gen_;
     return h;
 }
 
@@ -1257,7 +1352,29 @@ void Deko3dBackend::update_buffer(BufferHandle h, size_t offset, const void* dat
     if (h == 0 || h >= buffers_.size() || !buffers_[h].alive || !data || size == 0) return;
     DkBuf& b = buffers_[h];
     stat_buf_bytes_ += size;
+    b.content_gen = ++next_buf_gen_;
     if (b.dynamic) {
+        // Check SimpleVert (52B, alpha@32) or Quad4Uv (76B, alpha@24) diffuse alpha in L1 cache before copying to uncached ring.
+        if (!b.is_index && size <= 8192u && ((size % 52u == 0u) || (size % 76u == 0u))) {
+            const uint32_t vstride = (size % 52u == 0u) ? 52u : 76u;
+            const size_t alpha_off = (vstride == 52u) ? 32u : 24u;
+            const auto* cpu_bytes = static_cast<const uint8_t*>(data);
+            bool all_one = true;
+            for (size_t pos = alpha_off; pos + 4u <= size; pos += vstride) {
+                float a = 0.0f;
+                std::memcpy(&a, cpu_bytes + pos, 4u);
+                if (!(a >= 0.996f)) {
+                    all_one = false;
+                    break;
+                }
+            }
+            b.all_v2_alpha_one = all_one;
+            b.v2_alpha_stride = vstride;
+            b.v2_alpha_scanned = true;
+        } else {
+            b.v2_alpha_scanned = false;
+            b.all_v2_alpha_one = false;
+        }
         ensure_in_frame();
         const uint32_t off = ring_alloc(size);
         if (off == UINT32_MAX) return;
@@ -1272,14 +1389,19 @@ void Deko3dBackend::update_buffer(BufferHandle h, size_t offset, const void* dat
     const bool full_replace = (offset == 0u && size == b.size);
     if (full_replace && !b.is_index && size >= 48u && (size % 112u == 0u)) {
         const auto* cpu_bytes = static_cast<const uint8_t*>(data);
+        const size_t vcnt = size / 112u;
         bool all_one = true;
-        for (size_t pos = 44u; pos + 4u <= size; pos += 112u) {
+        b.v2_alpha_flags.resize(vcnt);
+        for (size_t vi = 0; vi < vcnt; ++vi) {
             float a = 0.0f;
-            std::memcpy(&a, cpu_bytes + pos, 4u);
-            if (!(a >= 0.996f)) {
-                all_one = false;
-                break;
-            }
+            std::memcpy(&a, cpu_bytes + vi * 112u + 44u, 4u);
+            const uint8_t ok = (a >= 0.996f) ? 1u : 0u;
+            b.v2_alpha_flags[vi] = ok;
+            if (!ok) all_one = false;
+        }
+        if (all_one) {
+            b.v2_alpha_flags.clear();
+            b.v2_alpha_flags.shrink_to_fit();
         }
         b.all_v2_alpha_one = all_one;
         b.v2_alpha_stride = 112u;
@@ -1287,6 +1409,7 @@ void Deko3dBackend::update_buffer(BufferHandle h, size_t offset, const void* dat
     } else {
         b.v2_alpha_scanned = false;
         b.all_v2_alpha_one = false;
+        b.v2_alpha_flags.clear();
     }
     const bool need_rename = (b.used_epoch > completed_epoch_) || (b.active_in_ring && b.active_ring_slot != frame_slot_);
     if (need_rename) {
@@ -1345,6 +1468,8 @@ void Deko3dBackend::destroy_buffer(BufferHandle h) {
         r.sz0 = static_cast<uint32_t>(b.size);
         retire_or_free(r);
     }
+    b.v2_alpha_flags.clear();
+    b.v2_alpha_flags.shrink_to_fit();
     b.shadow.clear();
     b.shadow.shrink_to_fit();
     b.alive = false;
@@ -1352,6 +1477,16 @@ void Deko3dBackend::destroy_buffer(BufferHandle h) {
 }
 
 TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, TextureFormat fmt, bool render_target) {
+    return create_texture_impl(width, height, 0u, fmt, render_target, fmt == TextureFormat::RGBX8);
+}
+
+TextureHandle Deko3dBackend::create_texture_mips(uint32_t width, uint32_t height, uint32_t mip_levels,
+                                                 TextureFormat fmt, bool opaque_alpha) {
+    return create_texture_impl(width, height, mip_levels, fmt, false, opaque_alpha || fmt == TextureFormat::RGBX8);
+}
+
+TextureHandle Deko3dBackend::create_texture_impl(uint32_t width, uint32_t height, uint32_t req_mips,
+                                                 TextureFormat fmt, bool render_target, bool opaque_alpha) {
     if (!initialized_ || width == 0 || height == 0) return 0;
 
     auto alloc_tex_handle = [&]() -> uint32_t {
@@ -1464,16 +1599,22 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
     }
 
     const bool is_bcn = !render_target && (fmt == TextureFormat::DXT1 || fmt == TextureFormat::DXT3 || fmt == TextureFormat::DXT5);
+    const bool is_astc = !render_target && (fmt == TextureFormat::ASTC_4x4);
     DkImageFormat dk_fmt = DkImageFormat_RGBA8_Unorm;
     if (is_bcn) {
         if (fmt == TextureFormat::DXT1) dk_fmt = DkImageFormat_RGBA_BC1;
         else if (fmt == TextureFormat::DXT3) dk_fmt = DkImageFormat_RGBA_BC2;
         else dk_fmt = DkImageFormat_RGBA_BC3;
+    } else if (is_astc) {
+        dk_fmt = DkImageFormat_RGBA_ASTC_4x4;
     }
     dk::ImageLayout layout;
-    uint32_t img_flags = is_bcn ? 0u : static_cast<uint32_t>(DkImageFlags_Usage2DEngine);
+    uint32_t img_flags = (is_bcn || is_astc) ? 0u : static_cast<uint32_t>(DkImageFlags_Usage2DEngine);
     if (render_target) img_flags |= DkImageFlags_UsageRender | DkImageFlags_HwCompression;
-    const uint32_t mip_levels = is_bcn ? 1u : calc_mip_levels(width, height, render_target);
+    const uint32_t max_mips = calc_mip_levels(width, height, render_target);
+    const uint32_t mip_levels = is_bcn
+        ? 1u
+        : (is_astc ? std::clamp(req_mips ? req_mips : 1u, 1u, max_mips) : max_mips);
     dk::ImageLayoutMaker{device_}
         .setFlags(img_flags)
         .setFormat(dk_fmt)
@@ -1493,7 +1634,6 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
         }
     }
 
-    const bool opaque_alpha = (fmt == TextureFormat::RGBX8);
     DkTex tex{};
     tex.alive = true;
     tex.image.initialize(layout, tex_memblock_, off);
@@ -1503,7 +1643,7 @@ TextureHandle Deko3dBackend::create_texture(uint32_t width, uint32_t height, Tex
     tex.height = height;
     tex.desc_slot = dslot;
     tex.mip_levels = mip_levels;
-    tex.fmt = is_bcn ? fmt : (opaque_alpha ? TextureFormat::RGBX8 : TextureFormat::RGBA8);
+    tex.fmt = (is_bcn || is_astc) ? fmt : (opaque_alpha ? TextureFormat::RGBX8 : TextureFormat::RGBA8);
     tex.render_target = render_target;
     tex.opaque_alpha = opaque_alpha;
 
@@ -1696,6 +1836,19 @@ void Deko3dBackend::update_texture(TextureHandle h, const void* data, size_t siz
     upload_texture_to_image(t, data, size);
 }
 
+void Deko3dBackend::update_texture_mips(TextureHandle h, const void* data, size_t size,
+                                        uint32_t mip_levels, bool all_pixels_opaque) {
+    if (h == 0 || h >= textures_.size() || !textures_[h].alive || textures_[h].is_depth_only || !data) return;
+    DkTex& t = textures_[h];
+    if (t.fmt != TextureFormat::ASTC_4x4) {
+        update_texture(h, data, size);
+        return;
+    }
+    ++stat_tex_up_;
+    t.all_pixels_opaque = all_pixels_opaque || t.opaque_alpha;
+    upload_astc_mips_to_image(t, data, size, mip_levels);
+}
+
 bool Deko3dBackend::read_texture(TextureHandle h, uint8_t* rgba_out, size_t size) {
     if (!initialized_ || h == 0 || h >= textures_.size() || !textures_[h].alive || textures_[h].is_depth_only || !rgba_out) return false;
     ++stat_read_tex_;
@@ -1785,9 +1938,100 @@ ShaderHandle Deko3dBackend::load_shader_pair(uint32_t vs_id, uint32_t ps_id) {
     return (ok_vs << 16) | ok_ps;
 }
 
-Deko3dDrawAlphaState Deko3dBackend::build_draw_alpha_state(BufferHandle vb) const {
-    const uint32_t th0 = bound_tex_[0];
-    const uint32_t th1 = bound_tex_[1];
+bool Deko3dBackend::compute_draw_v2_alpha_one(BufferHandle vb, uint32_t stride, BufferHandle ib, uint32_t index_count,
+                                              uint32_t start_index, int32_t base_vertex, VertexLayout layout, bool index_32bit) {
+    if (vb == 0 || vb >= buffers_.size() || !buffers_[vb].alive) return false;
+    DkBuf& vbuf = buffers_[vb];
+    if (layout == VertexLayout::UiSimple || layout == VertexLayout::Quad4Uv) {
+        if (vbuf.v2_alpha_scanned && vbuf.v2_alpha_stride == stride) return vbuf.all_v2_alpha_one;
+        return false;
+    }
+    if (layout != VertexLayout::Mesh7Vec4 || stride < 48u || vbuf.dynamic) return false;
+
+    if (!vbuf.v2_alpha_scanned || vbuf.v2_alpha_stride != stride) {
+        const uint8_t* bytes = !vbuf.shadow.empty()
+            ? vbuf.shadow.data()
+            : (vbuf.active_in_ring
+                   ? (static_cast<const uint8_t*>(dynamic_ring_memblocks_[vbuf.active_ring_slot].getCpuAddr()) + vbuf.active_offset)
+                   : (static_cast<const uint8_t*>(data_memblock_.getCpuAddr()) + vbuf.offset));
+        const size_t vcnt = vbuf.size / stride;
+        bool all_one = (vcnt > 0u);
+        vbuf.v2_alpha_flags.resize(vcnt);
+        for (size_t vi = 0; vi < vcnt; ++vi) {
+            float a = 0.0f;
+            std::memcpy(&a, bytes + vi * stride + 44u, 4u);
+            const uint8_t ok = (a >= 0.996f) ? 1u : 0u;
+            vbuf.v2_alpha_flags[vi] = ok;
+            if (!ok) all_one = false;
+        }
+        if (all_one) {
+            vbuf.v2_alpha_flags.clear();
+            vbuf.v2_alpha_flags.shrink_to_fit();
+        }
+        vbuf.all_v2_alpha_one = all_one;
+        vbuf.v2_alpha_stride = stride;
+        vbuf.v2_alpha_scanned = true;
+    }
+
+    if (vbuf.all_v2_alpha_one) return true;
+    if (vbuf.v2_alpha_flags.empty() || ib == 0 || ib >= buffers_.size() || !buffers_[ib].alive) return false;
+    const DkBuf& ibuf = buffers_[ib];
+    if (ibuf.dynamic || index_count == 0u) return false;
+
+    const DrawV2AlphaKey key{
+        vb, ib, vbuf.content_gen, ibuf.content_gen,
+        start_index, index_count, base_vertex,
+        (stride << 1) | (index_32bit ? 1u : 0u),
+    };
+    if (auto it = draw_v2_alpha_cache_.find(key); it != draw_v2_alpha_cache_.end()) {
+        return it->second;
+    }
+
+    const uint8_t* ib_bytes = !ibuf.shadow.empty()
+        ? ibuf.shadow.data()
+        : (ibuf.active_in_ring
+               ? (static_cast<const uint8_t*>(dynamic_ring_memblocks_[ibuf.active_ring_slot].getCpuAddr()) + ibuf.active_offset)
+               : (static_cast<const uint8_t*>(data_memblock_.getCpuAddr()) + ibuf.offset));
+    const size_t elem_sz = index_32bit ? 4u : 2u;
+    const size_t need_bytes = (static_cast<size_t>(start_index) + index_count) * elem_sz;
+    bool range_one = (need_bytes <= ibuf.size);
+    const size_t vcnt = vbuf.v2_alpha_flags.size();
+    const uint8_t* flags = vbuf.v2_alpha_flags.data();
+    if (range_one) {
+        if (index_32bit) {
+            const auto* idx32 = reinterpret_cast<const uint32_t*>(ib_bytes) + start_index;
+            for (uint32_t i = 0; i < index_count; ++i) {
+                const int64_t vi = static_cast<int64_t>(idx32[i]) + static_cast<int64_t>(base_vertex);
+                if (vi < 0 || static_cast<size_t>(vi) >= vcnt || flags[vi] == 0u) {
+                    range_one = false;
+                    break;
+                }
+            }
+        } else {
+            const auto* idx16 = reinterpret_cast<const uint16_t*>(ib_bytes) + start_index;
+            for (uint32_t i = 0; i < index_count; ++i) {
+                const int64_t vi = static_cast<int64_t>(idx16[i]) + static_cast<int64_t>(base_vertex);
+                if (vi < 0 || static_cast<size_t>(vi) >= vcnt || flags[vi] == 0u) {
+                    range_one = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (draw_v2_alpha_cache_.size() >= 16384u) {
+        draw_v2_alpha_cache_.clear();
+    }
+    draw_v2_alpha_cache_.emplace(key, range_one);
+    return range_one;
+}
+
+Deko3dDrawAlphaState Deko3dBackend::build_draw_alpha_state(bool v2_alpha_one) const {
+    auto tex_opaque = [&](uint32_t th) -> bool {
+        return (th == 0) ||
+               (th < textures_.size() && textures_[th].alive &&
+                (textures_[th].opaque_alpha || textures_[th].all_pixels_opaque));
+    };
     Deko3dDrawAlphaState st{};
     st.vs_id = active_shader_pair_ >> 16;
     st.ps_id = active_shader_pair_ & 0xffffu;
@@ -1802,23 +2046,21 @@ Deko3dDrawAlphaState Deko3dBackend::build_draw_alpha_state(BufferHandle vb) cons
     st.blend_src = current_blend_.src_factor;
     st.blend_dst = current_blend_.dst_factor;
     st.blend_op = current_blend_.op;
-    st.tex0_opaque = (th0 == 0) ||
-        (th0 < textures_.size() && textures_[th0].alive &&
-         (textures_[th0].opaque_alpha || textures_[th0].all_pixels_opaque));
-    st.tex1_opaque = (th1 == 0) ||
-        (th1 < textures_.size() && textures_[th1].alive &&
-         (textures_[th1].opaque_alpha || textures_[th1].all_pixels_opaque));
-    st.v2_alpha_one = (vb != 0 && vb < buffers_.size() && buffers_[vb].all_v2_alpha_one);
+    st.tex0_opaque = tex_opaque(bound_tex_[0]);
+    st.tex1_opaque = tex_opaque(bound_tex_[1]);
+    st.tex2_opaque = tex_opaque(bound_tex_[2]);
+    st.tex3_opaque = tex_opaque(bound_tex_[3]);
+    st.v2_alpha_one = v2_alpha_one;
     st.vs_consts = vs_consts_.data();
     return st;
 }
 
-bool Deko3dBackend::is_opaque_draw(BufferHandle vb) const {
-    return classify_deko3d_opaque_draw(build_draw_alpha_state(vb));
+bool Deko3dBackend::is_opaque_draw(bool v2_alpha_one) const {
+    return classify_deko3d_opaque_draw(build_draw_alpha_state(v2_alpha_one));
 }
 
-bool Deko3dBackend::can_disable_opaque_blend(BufferHandle vb) const {
-    return classify_deko3d_disable_opaque_blend(build_draw_alpha_state(vb));
+bool Deko3dBackend::can_disable_opaque_blend(bool v2_alpha_one) const {
+    return classify_deko3d_disable_opaque_blend(build_draw_alpha_state(v2_alpha_one));
 }
 
 void Deko3dBackend::bind_shaders(ShaderHandle pair) {
@@ -1826,9 +2068,9 @@ void Deko3dBackend::bind_shaders(ShaderHandle pair) {
     sync_bound_shaders();
 }
 
-void Deko3dBackend::sync_bound_shaders(BufferHandle vb) {
+void Deko3dBackend::sync_bound_shaders(bool v2_alpha_one) {
     if (!initialized_ || !in_frame_ || !default_shaders_loaded_) return;
-    const bool alpha_test_on = !is_opaque_draw(vb);
+    const bool alpha_test_on = !is_opaque_draw(v2_alpha_one);
     const int s0_cop = static_cast<int>(ps_consts_[17u * 4u + 0u] + 0.5f);
     const int s0_aop = static_cast<int>(ps_consts_[17u * 4u + 1u] + 0.5f);
     const int s0_cpk = static_cast<int>(ps_consts_[17u * 4u + 2u] + 0.5f);
@@ -1859,6 +2101,8 @@ void Deko3dBackend::sync_bound_shaders(BufferHandle vb) {
         if (!alpha_test_on) {
             if (std_mod && default_ui_fast_opaque_loaded_) fs = &default_ui_fast_opaque_fs_;
             else if (default_ui_opaque_loaded_) fs = &default_ui_opaque_fs_;
+        } else if (variant == 6u && default_ui_fast_cutout_loaded_) {
+            fs = &default_ui_fast_cutout_fs_;
         }
         cur_cmdbuf().bindShaders(DkStageFlag_GraphicsMask, {&default_vs_, fs});
         return;
@@ -1870,7 +2114,8 @@ void Deko3dBackend::sync_bound_shaders(BufferHandle vb) {
     if (vs_id >= 100u && (vs_id - 100u) < loaded_shaders_.size() && shader_loaded_[vs_id - 100u]) {
         vs = &loaded_shaders_[vs_id - 100u];
         if (ps_id >= 100u && (ps_id - 100u) < loaded_shaders_.size() && shader_loaded_[ps_id - 100u]) {
-            fs = &loaded_shaders_[ps_id - 100u];
+            const uint32_t pidx = ps_id - 100u;
+            fs = (!alpha_test_on && shader_opaque_loaded_[pidx]) ? &loaded_shaders_opaque_[pidx] : &loaded_shaders_[pidx];
         } else if (variant == 2u && mesh_ff_fast_opaque_loaded_) {
             fs = &mesh_ff_fast_opaque_fs_;
         } else if (variant == 3u && mesh_ff_fast_fog_opaque_loaded_) {
@@ -1888,7 +2133,8 @@ void Deko3dBackend::sync_bound_shaders(BufferHandle vb) {
         }
     } else if (ps_id >= 100u && quad_4uv_loaded_ && (ps_id - 100u) < loaded_shaders_.size() && shader_loaded_[ps_id - 100u]) {
         vs = &quad_4uv_vs_;
-        fs = &loaded_shaders_[ps_id - 100u];
+        const uint32_t pidx = ps_id - 100u;
+        fs = (!alpha_test_on && shader_opaque_loaded_[pidx]) ? &loaded_shaders_opaque_[pidx] : &loaded_shaders_[pidx];
     }
     cur_cmdbuf().bindShaders(DkStageFlag_GraphicsMask, {vs, fs});
 }
@@ -2002,31 +2248,8 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
         ib == 0 || ib >= buffers_.size() || !buffers_[ib].alive) return;
     ensure_in_frame();
     flush_render_target();
-    {
-        DkBuf& vbuf = buffers_[vb];
-        if (!vbuf.dynamic && layout == VertexLayout::Mesh7Vec4 && stride >= 48u &&
-            (!vbuf.v2_alpha_scanned || vbuf.v2_alpha_stride != stride)) {
-            const uint8_t* bytes = !vbuf.shadow.empty()
-                ? vbuf.shadow.data()
-                : (vbuf.active_in_ring
-                       ? (static_cast<const uint8_t*>(dynamic_ring_memblocks_[vbuf.active_ring_slot].getCpuAddr()) + vbuf.active_offset)
-                       : (static_cast<const uint8_t*>(data_memblock_.getCpuAddr()) + vbuf.offset));
-            const size_t nbytes = vbuf.size;
-            bool all_one = (nbytes >= stride);
-            for (size_t pos = 44u; pos + 4u <= nbytes; pos += stride) {
-                float a = 0.0f;
-                std::memcpy(&a, bytes + pos, 4u);
-                if (!(a >= 0.996f)) {
-                    all_one = false;
-                    break;
-                }
-            }
-            vbuf.all_v2_alpha_one = all_one;
-            vbuf.v2_alpha_stride = stride;
-            vbuf.v2_alpha_scanned = true;
-        }
-    }
-    sync_bound_shaders(vb);
+    const bool draw_v2_alpha_one = compute_draw_v2_alpha_one(vb, stride, ib, index_count, start_index, base_vertex, layout, index_32bit);
+    sync_bound_shaders(draw_v2_alpha_one);
     ++stat_draws_;
     const uint32_t draw_tris = (topo == PrimitiveTopology::TriangleList)
                                    ? (index_count / 3u)
@@ -2035,7 +2258,7 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
                                           : 0u);
     stat_tris_ += draw_tris;
     {
-        const bool skip_blend = can_disable_opaque_blend(vb);
+        const bool skip_blend = can_disable_opaque_blend(draw_v2_alpha_one);
         const bool eff_blend = current_blend_.enabled && !skip_blend;
         if (cmd_blend_enabled_ != eff_blend) {
             dk::ColorState cs;
@@ -2064,6 +2287,11 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
             auto& pm = slot_passes_[frame_slot_][pcnt - 1u];
             pm.draws += 1u;
             pm.tris += draw_tris;
+            if ((cmd_shader_key_ & 0xfu) < 2u) pm.non_fast += 1u;
+            if (!is_opaque_draw(draw_v2_alpha_one)) pm.cutout += 1u;
+            if (!current_depth_.write_enabled) pm.zw0 += 1u;
+            if ((active_shader_pair_ & 0xffffu) >= 100u) pm.custom_ps += 1u;
+            if (ps_consts_[19u * 4u + 2u] > 1.5f) pm.multi_tex += 1u;
             if (has_custom_vp_) {
                 pm.vpw = static_cast<uint32_t>(std::max(0.0f, current_vp_.width));
                 pm.vph = static_cast<uint32_t>(std::max(0.0f, current_vp_.height));
@@ -2072,7 +2300,7 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
                 pm.vph = pm.rh;
             }
         }
-        if (is_opaque_draw(vb) && ((active_shader_pair_ & 0xffffu) < 100u)) {
+        if (is_opaque_draw(draw_v2_alpha_one) && ((active_shader_pair_ & 0xffffu) < 100u)) {
             ++stat_opaque_draws_;
         }
 #endif
@@ -2261,17 +2489,21 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
         }
     }
 
+    const bool effect_no_aniso = !current_depth_.write_enabled && current_blend_.enabled;
     std::array<DkResHandle, 4> tex_handles{};
-    const uint8_t ui_mip_mask = (layout == VertexLayout::UiSimple) ? 0x20u : 0x0u;
     for (uint32_t s = 0; s < 4u; ++s) {
         uint32_t slot = 0;
         const uint32_t th = bound_tex_[s];
+        bool single_mip = (layout != VertexLayout::Mesh7Vec4);
         if (th == active_rt_ && active_rt_ != 0) {
             slot = (((used_stages >> s) & 1u) != 0u) ? self_copy_slot : 0u;
+            single_mip = true;
         } else if (th != 0 && th < textures_.size() && textures_[th].alive && !textures_[th].is_depth_only) {
             slot = textures_[th].desc_slot;
+            if (textures_[th].mip_levels <= 1u) single_mip = true;
         }
-        tex_handles[s] = dkMakeTextureHandle(slot, static_cast<uint32_t>(bound_samp_[s] | ui_mip_mask));
+        const uint8_t mip_mask = single_mip ? 0x20u : (effect_no_aniso ? 0x40u : 0x0u);
+        tex_handles[s] = dkMakeTextureHandle(slot, static_cast<uint32_t>(bound_samp_[s] | mip_mask));
     }
     if (!cmd_tex_valid_ || tex_handles != cmd_bound_tex_) {
         cb.bindTextures(DkStage_Fragment, 0, tex_handles);

@@ -1,4 +1,5 @@
 #include "packs/packs.hpp"
+#include "rhi/rhi.hpp"
 
 #include <algorithm>
 #include <csetjmp>
@@ -458,6 +459,90 @@ bool bmp_load_iti(const std::string& path, ItiImage& out, bool load_raw_tail) {
 
     std::fclose(fp);
     return true;
+}
+
+bool bmp_load_iti_zast(const std::string& path, ZastTexture& out) {
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+
+    uint8_t hdr[24]{};
+    if (std::fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
+        std::fclose(fp);
+        return false;
+    }
+    const uint32_t iti_magic = read_u32_le(hdr + 0);
+    const uint32_t width = read_u32_le(hdr + 4);
+    const uint32_t height = read_u32_le(hdr + 8);
+    const uint32_t zast_magic = read_u32_le(hdr + 12);
+    const uint16_t version = static_cast<uint16_t>(hdr[16] | (static_cast<uint16_t>(hdr[17]) << 8));
+    const uint8_t mip_levels = hdr[18];
+    const uint8_t flags = hdr[19];
+    const uint32_t payload_bytes = read_u32_le(hdr + 20);
+
+    if ((iti_magic != 0x378u && iti_magic != 0x379u) ||
+        zast_magic != ZastTexture::kMagic ||
+        version != ZastTexture::kVersion ||
+        width == 0u || height == 0u || width > 8192u || height > 8192u ||
+        mip_levels == 0u || mip_levels > 16u) {
+        std::fclose(fp);
+        return false;
+    }
+
+    const size_t expected = rhi::calc_astc4x4_mip_bytes(width, height, mip_levels);
+    if (expected == 0u || payload_bytes != expected) {
+        std::fclose(fp);
+        return false;
+    }
+
+    out.width = width;
+    out.height = height;
+    out.mip_levels = mip_levels;
+    out.has_alpha = (iti_magic == 0x379u) || ((flags & ZastTexture::kFlagHasAlpha) != 0u);
+    out.all_pixels_opaque = !out.has_alpha || ((flags & ZastTexture::kFlagAllPixelsOpaque) != 0u);
+    out.mip_data.resize(payload_bytes);
+    const bool ok = (std::fread(out.mip_data.data(), 1, payload_bytes, fp) == payload_bytes);
+    std::fclose(fp);
+    if (!ok) {
+        out.mip_data.clear();
+        return false;
+    }
+    return true;
+}
+
+bool write_iti_zast(const std::string& path, const ZastTexture& tex) {
+    if (tex.width == 0u || tex.height == 0u || tex.mip_levels == 0u || tex.mip_levels > 16u) {
+        return false;
+    }
+    const size_t expected = rhi::calc_astc4x4_mip_bytes(tex.width, tex.height, tex.mip_levels);
+    if (expected == 0u || tex.mip_data.size() != expected || expected > UINT32_MAX) {
+        return false;
+    }
+    std::FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+
+    auto write_u32_le = [](uint8_t* p, uint32_t v) {
+        p[0] = static_cast<uint8_t>(v & 0xffu);
+        p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+        p[2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+        p[3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+    };
+
+    uint8_t hdr[24]{};
+    write_u32_le(hdr + 0, tex.has_alpha ? 0x379u : 0x378u);
+    write_u32_le(hdr + 4, tex.width);
+    write_u32_le(hdr + 8, tex.height);
+    write_u32_le(hdr + 12, ZastTexture::kMagic);
+    hdr[16] = static_cast<uint8_t>(ZastTexture::kVersion & 0xffu);
+    hdr[17] = static_cast<uint8_t>((ZastTexture::kVersion >> 8) & 0xffu);
+    hdr[18] = tex.mip_levels;
+    hdr[19] = static_cast<uint8_t>((tex.all_pixels_opaque ? ZastTexture::kFlagAllPixelsOpaque : 0u) |
+                                   (tex.has_alpha ? ZastTexture::kFlagHasAlpha : 0u));
+    write_u32_le(hdr + 20, static_cast<uint32_t>(expected));
+
+    const bool ok = (std::fwrite(hdr, 1, sizeof(hdr), fp) == sizeof(hdr)) &&
+                    (std::fwrite(tex.mip_data.data(), 1, tex.mip_data.size(), fp) == tex.mip_data.size());
+    std::fclose(fp);
+    return ok;
 }
 
 Mmv3Decoder::~Mmv3Decoder() {

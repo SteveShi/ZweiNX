@@ -2,11 +2,13 @@
 #include "hle/win32_hle.hpp"
 #include "packs/packs.hpp"
 #include "rhi/rhi_deko3d_policy.hpp"
+#include "rhi/rhi_threaded.hpp"
 #include "runtime/dsound_mixer.hpp"
 #include "runtime/guest_arena.hpp"
 #include "runtime/guest_cpu.hpp"
 #include "runtime/recomp_fast_collision.hpp"
 #include "runtime/recomp_fast_draw.hpp"
+#include "runtime/recomp_fast_scene.hpp"
 #include "runtime/recomp_fastmath.hpp"
 #include "runtime/vfs.hpp"
 
@@ -537,7 +539,275 @@ void test_deko3d_sampler_and_opaque_draw_policy() {
     set_vc_w(94u, 1.0f);
     require(zweinx::rhi::classify_deko3d_opaque_draw(castle), "vert_29 with c94.w=1.0, c95.w=1.0 should be opaque");
 
+    // 6. UiSimple (vs_id=0) opaque/blend-skip & SELECTARG1/SELECTARG2 alpha rules.
+    zweinx::rhi::Deko3dDrawAlphaState ui{};
+    ui.vs_id = 0u;
+    ui.ps_id = 0u;
+    ui.afunc = 5;
+    ui.aref = 0.0f;
+    ui.s0_aop = 4; // MODULATE
+    ui.s0_apk = 0x02; // TEX * DIFFUSE
+    ui.s1_cop = 1;
+    ui.depth_write = true;
+    ui.blend_enabled = true;
+    ui.blend_src = 5u;
+    ui.blend_dst = 6u;
+    ui.blend_op = 1u;
+    ui.tex0_opaque = true;
+    ui.v2_alpha_one = true;
+    require(zweinx::rhi::classify_deko3d_opaque_draw(ui),
+            "UiSimple opaque quad with tex0_opaque and v2_alpha_one must allow early-Z");
+    require(zweinx::rhi::classify_deko3d_disable_opaque_blend(ui),
+            "UiSimple opaque quad with tex0_opaque and v2_alpha_one must allow blend skip");
+
+    ui.v2_alpha_one = false;
+    require(!zweinx::rhi::classify_deko3d_opaque_draw(ui),
+            "UiSimple faded quad (v2_alpha_one=false) must NOT be opaque");
+    require(!zweinx::rhi::classify_deko3d_disable_opaque_blend(ui),
+            "UiSimple faded quad (v2_alpha_one=false) must NOT disable blend");
+
+    // SELECTARG1 = DIFFUSE over non-opaque RT with v2_alpha_one=true -> output alpha is 1.0.
+    ui.tex0_opaque = false;
+    ui.v2_alpha_one = true;
+    ui.s0_aop = 2; // SELECTARG1
+    ui.s0_apk = 0x00; // DIFFUSE
+    require(zweinx::rhi::classify_deko3d_opaque_draw(ui),
+            "UiSimple SELECTARG1=DIFFUSE with v2_alpha_one=true must be opaque even over non-opaque RT");
+    require(zweinx::rhi::classify_deko3d_disable_opaque_blend(ui),
+            "UiSimple SELECTARG1=DIFFUSE with v2_alpha_one=true must disable redundant blend");
+
     std::cout << "[PASS] Deko3D sampler + opaque-draw / planar-clip / VS-alpha policy verified\n";
+}
+
+void test_zast_astc_container_and_threaded_rhi_and_fast_scene() {
+    auto require = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "[FAIL] " << msg << "\n";
+            std::abort();
+        }
+    };
+
+    // 1. ASTC 4x4 mip size calculation & ZAST container roundtrip.
+    require(zweinx::rhi::calc_full_mip_levels(256u, 128u) == 9u, "256x128 full mip chain must have 9 levels");
+    const uint32_t mips = zweinx::rhi::calc_full_mip_levels(8u, 8u);
+    require(mips == 4u, "8x8 full mip chain must have 4 levels (8,4,2,1)");
+    const size_t expected_bytes = zweinx::rhi::calc_astc4x4_mip_bytes(8u, 8u, mips);
+    // 8x8 -> 4 blocks (64B), 4x4 -> 1 block (16B), 2x2 -> 1 block (16B), 1x1 -> 1 block (16B) = 112B.
+    require(expected_bytes == 112u, "8x8 ASTC 4x4 full mip bytes must equal 112 bytes");
+
+    std::vector<uint8_t> payload(expected_bytes);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+
+    zweinx::packs::ZastTexture src_zast{};
+    src_zast.width = 8u;
+    src_zast.height = 8u;
+    src_zast.mip_levels = static_cast<uint8_t>(mips);
+    src_zast.has_alpha = true;
+    src_zast.all_pixels_opaque = true;
+    src_zast.mip_data = payload;
+
+    const std::string zast_path = "/tmp/zweinx_test_zast.iti";
+    const std::string legacy_path = "/tmp/zweinx_test_legacy.iti";
+    require(zweinx::packs::write_iti_zast(zast_path, src_zast), "write_iti_zast must succeed");
+
+    zweinx::packs::ZastTexture decoded{};
+    require(zweinx::packs::bmp_load_iti_zast(zast_path, decoded),
+            "bmp_load_iti_zast must decode written ZAST container");
+    require(decoded.width == 8u && decoded.height == 8u && decoded.mip_levels == mips &&
+                decoded.has_alpha && decoded.all_pixels_opaque && decoded.mip_data == payload,
+            "ZAST roundtrip fields and mip payload must match bit-identically");
+
+    // Non-ZAST legacy ITI bytes must cleanly return false so caller falls back to JPEG/raw path.
+    {
+        std::vector<uint8_t> non_zast(64u, 0u);
+        non_zast[0] = 0x78u;
+        non_zast[1] = 0x03u;
+        std::FILE* fp = std::fopen(legacy_path.c_str(), "wb");
+        require(fp != nullptr, "failed to create legacy test file");
+        std::fwrite(non_zast.data(), 1, non_zast.size(), fp);
+        std::fclose(fp);
+    }
+    zweinx::packs::ZastTexture dummy{};
+    require(!zweinx::packs::bmp_load_iti_zast(legacy_path, dummy),
+            "bmp_load_iti_zast must reject legacy non-ZAST ITI data");
+    std::remove(zast_path.c_str());
+    std::remove(legacy_path.c_str());
+
+    // 2. ThreadedRhiBackend FIFO execution + ASTC upload + D3D9Hle::try_create_astc_texture_00483050.
+    class RecordingAstcBackend final : public zweinx::rhi::Backend {
+    public:
+        std::vector<std::string> log;
+        uint32_t next_buf = 1;
+        uint32_t next_tex = 1;
+        uint32_t last_mips = 0;
+        bool last_opaque = false;
+        size_t last_mip_bytes = 0;
+
+        bool init(uint32_t, uint32_t) override { log.push_back("init"); return true; }
+        bool supports_astc() const override { return true; }
+        void shutdown() override { log.push_back("shutdown"); }
+        void begin_frame() override { log.push_back("begin"); }
+        void end_frame_and_present() override { log.push_back("present"); }
+        void set_viewport(const zweinx::rhi::Viewport&) override {}
+        void clear(uint32_t, uint32_t, float, uint8_t) override {}
+        zweinx::rhi::BufferHandle create_buffer(size_t, bool, bool) override { return next_buf++; }
+        void update_buffer(zweinx::rhi::BufferHandle, size_t, const void*, size_t) override { log.push_back("up_buf"); }
+        void destroy_buffer(zweinx::rhi::BufferHandle) override {}
+        zweinx::rhi::TextureHandle create_texture(uint32_t, uint32_t, zweinx::rhi::TextureFormat, bool) override {
+            return next_tex++;
+        }
+        zweinx::rhi::TextureHandle create_texture_mips(uint32_t, uint32_t, uint32_t mips_in,
+                                                       zweinx::rhi::TextureFormat fmt, bool opaque) override {
+            if (fmt != zweinx::rhi::TextureFormat::ASTC_4x4) return 0u;
+            last_mips = mips_in;
+            last_opaque = opaque;
+            log.push_back("create_astc");
+            return next_tex++;
+        }
+        void update_texture(zweinx::rhi::TextureHandle, const void*, size_t) override {}
+        void update_texture_mips(zweinx::rhi::TextureHandle, const void*, size_t sz,
+                                 uint32_t mips_in, bool opaque) override {
+            last_mip_bytes = sz;
+            last_mips = mips_in;
+            last_opaque = opaque;
+            log.push_back("up_astc");
+        }
+        bool read_texture(zweinx::rhi::TextureHandle, uint8_t*, size_t) override { return false; }
+        void destroy_texture(zweinx::rhi::TextureHandle) override {}
+        void set_render_target(zweinx::rhi::TextureHandle, zweinx::rhi::TextureHandle) override {}
+        zweinx::rhi::ShaderHandle load_shader_pair(uint32_t, uint32_t) override { return 1u; }
+        void bind_shaders(zweinx::rhi::ShaderHandle) override {}
+        void set_vs_constants(uint32_t, const float*, uint32_t) override {}
+        void set_ps_constants(uint32_t, const float*, uint32_t) override {}
+        void set_blend_state(const zweinx::rhi::BlendState&) override {}
+        void set_depth_state(const zweinx::rhi::DepthState&) override {}
+        void set_cull_mode(uint8_t, bool) override {}
+        void bind_texture(uint32_t, zweinx::rhi::TextureHandle) override {}
+        void set_sampler_wrap(uint32_t, uint8_t, uint8_t) override {}
+        void set_sampler_filter(uint32_t, bool, bool) override {}
+        void draw_indexed(zweinx::rhi::PrimitiveTopology, zweinx::rhi::BufferHandle, uint32_t,
+                          zweinx::rhi::BufferHandle, uint32_t, uint32_t, int32_t,
+                          zweinx::rhi::VertexLayout, bool) override {
+            log.push_back("draw");
+        }
+    };
+
+    auto rec = std::make_unique<RecordingAstcBackend>();
+    auto* rec_ptr = rec.get();
+    zweinx::rhi::ThreadedRhiBackend threaded(std::move(rec), 1);
+    require(threaded.init(1280u, 720u), "ThreadedRhiBackend::init must succeed");
+    require(threaded.supports_astc(), "ThreadedRhiBackend must forward supports_astc()");
+
+    const auto vb = threaded.create_buffer(64u, true, false);
+    const auto ib = threaded.create_buffer(12u, true, true);
+    const uint8_t dummy_vb[16]{};
+    threaded.begin_frame();
+    threaded.update_buffer(vb, 0u, dummy_vb, sizeof(dummy_vb));
+    threaded.draw_indexed(zweinx::rhi::PrimitiveTopology::TriangleList, vb, 16u, ib, 3u);
+    threaded.end_frame_and_present();
+    threaded.flush();
+
+    require(rec_ptr->log.size() == 5u &&
+                rec_ptr->log[0] == "init" && rec_ptr->log[1] == "begin" &&
+                rec_ptr->log[2] == "up_buf" && rec_ptr->log[3] == "draw" &&
+                rec_ptr->log[4] == "present",
+            "ThreadedRhiBackend must execute commands in strict FIFO order");
+
+    // Test D3D9Hle::try_create_astc_texture_00483050 end-to-end through ThreadedRhiBackend.
+    zweinx::runtime::GuestArena arena;
+    uint8_t* mem = arena.ptr(zweinx::runtime::GuestArena::kArenaBase);
+    zweinx::hle::D3D9Hle d3d9(arena, &threaded);
+    const uint32_t fake_dev = arena.guest_heap_alloc(64u, 16u);
+    const uint32_t tex_obj = arena.guest_heap_alloc(64u, 16u);
+    const uint32_t rgb_va = arena.guest_heap_alloc(64u, 16u);
+    const uint32_t alpha_va = arena.guest_heap_alloc(64u, 16u);
+    zweinx::runtime::mem_w32(mem, 0x02d8b5ccu, fake_dev);
+    zweinx::runtime::mem_w32(mem, 0x005d8990u, 2u);
+    d3d9.register_pending_astc(rgb_va, alpha_va, std::move(decoded));
+    require(d3d9.try_create_astc_texture_00483050(mem, tex_obj, 8u, 8u, rgb_va, alpha_va, 1u),
+            "try_create_astc_texture_00483050 must succeed for registered ZAST texture");
+    threaded.flush();
+    require(zweinx::runtime::mem_r32(mem, tex_obj + 0x00u) != 0u, "tex_obj+0x00 must hold created COM texture");
+    require(zweinx::runtime::mem_r32(mem, tex_obj + 0x08u) == 8u &&
+                zweinx::runtime::mem_r32(mem, tex_obj + 0x0cu) == 8u,
+            "tex_obj width/height must be populated");
+    require(zweinx::runtime::mem_r32(mem, tex_obj + 0x1cu) == 212u, "tex_obj fmt_code must match sub_00483050");
+    require(rec_ptr->last_mips == 4u && rec_ptr->last_opaque && rec_ptr->last_mip_bytes == expected_bytes,
+            "ASTC mip chain must reach backend through ThreadedRhiBackend");
+    threaded.shutdown();
+
+    // 3. Native scene helpers: fast_sub_00478850 (scale extract) & fast_sub_00474ae0 (frustum sphere test).
+    zweinx::runtime::GuestCtx ctx{};
+    ctx.esp = zweinx::runtime::GuestArena::kStackTop - 0x400u;
+    const uint32_t mat_va = arena.guest_heap_alloc(64u, 16u);
+    const uint32_t out_va = arena.guest_heap_alloc(16u, 16u);
+    const float mat_scale[16] = {
+        3.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 4.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 5.0f, 0.0f,
+        9.0f, 8.0f, 7.0f, 1.0f,
+    };
+    std::memcpy(arena.ptr(mat_va), mat_scale, sizeof(mat_scale));
+    ctx.ecx = mat_va;
+    zweinx::runtime::push32(&ctx, mem, out_va);
+    zweinx::runtime::push32(&ctx, mem, 0xdeadbeefu);
+    zweinx::runtime::fast_sub_00478850(&ctx, mem);
+    require(std::fabs(zweinx::runtime::mem_rf32(mem, out_va + 0u) - 3.0f) < 1e-4f &&
+                std::fabs(zweinx::runtime::mem_rf32(mem, out_va + 4u) - 4.0f) < 1e-4f &&
+                std::fabs(zweinx::runtime::mem_rf32(mem, out_va + 8u) - 5.0f) < 1e-4f &&
+                std::fabs(zweinx::runtime::mem_rf32(mem, out_va + 12u) - 0.0f) < 1e-4f,
+            "fast_sub_00478850 must extract 3-axis scale with w=0");
+
+    const uint32_t id_va = arena.guest_heap_alloc(64u, 16u);
+    const float id_mat[16] = {
+        1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1
+    };
+    std::memcpy(arena.ptr(id_va), id_mat, sizeof(id_mat));
+    const uint32_t sph_in = arena.guest_heap_alloc(16u, 16u);
+    zweinx::runtime::mem_wf32(mem, sph_in + 0u, 0.0f);
+    zweinx::runtime::mem_wf32(mem, sph_in + 4u, 0.0f);
+    zweinx::runtime::mem_wf32(mem, sph_in + 8u, 0.5f);
+    uint32_t rad_bits = 0;
+    const float rad = 0.2f;
+    std::memcpy(&rad_bits, &rad, 4u);
+    zweinx::runtime::push32(&ctx, mem, rad_bits);
+    zweinx::runtime::push32(&ctx, mem, id_va);
+    zweinx::runtime::push32(&ctx, mem, sph_in);
+    zweinx::runtime::push32(&ctx, mem, 0xdeadbeefu);
+    zweinx::runtime::fast_sub_00474ae0(&ctx, mem);
+    require(ctx.eax == 1u, "fast_sub_00474ae0 must classify inside-frustum sphere as visible");
+
+    zweinx::runtime::mem_wf32(mem, sph_in + 0u, 5.0f);
+    zweinx::runtime::push32(&ctx, mem, rad_bits);
+    zweinx::runtime::push32(&ctx, mem, id_va);
+    zweinx::runtime::push32(&ctx, mem, sph_in);
+    zweinx::runtime::push32(&ctx, mem, 0xdeadbeefu);
+    zweinx::runtime::fast_sub_00474ae0(&ctx, mem);
+    require(ctx.eax == 0u, "fast_sub_00474ae0 must cull outside-frustum sphere");
+
+    // 4. Manual camera rotation gate (0x0053031f): unlocked in active gameplay, blocked in menus/events/dialogue/gadgets/transitions.
+    zweinx::runtime::mem_w32(mem, 0x036262a8u, 0u);
+    zweinx::runtime::mem_w8(mem, 0x036263a0u, 0u);
+    zweinx::runtime::mem_w32(mem, 0x036261bcu, 0u);
+    zweinx::runtime::mem_w32(mem, 0x036261c4u, 0u);
+    zweinx::runtime::mem_w32(mem, 0x03626370u, 0u);
+    zweinx::runtime::mem_w32(mem, 0x0362635cu, 0u);
+    require(zweinx::runtime::allow_manual_camera_0053031f(mem),
+            "manual camera rotation must be allowed during normal gameplay even when dev flag 0x36262a8 == 0");
+    zweinx::runtime::mem_w8(mem, 0x036263a0u, 1u);
+    require(!zweinx::runtime::allow_manual_camera_0053031f(mem),
+            "manual camera rotation must be blocked while menu is open (0x36263a0 != 0)");
+    zweinx::runtime::mem_w8(mem, 0x036263a0u, 0u);
+    zweinx::runtime::mem_w32(mem, 0x036261c4u, 1u);
+    require(!zweinx::runtime::allow_manual_camera_0053031f(mem),
+            "manual camera rotation must be blocked during dialogue (0x36261c4 != 0)");
+    zweinx::runtime::mem_w32(mem, 0x036261c4u, 0u);
+    zweinx::runtime::mem_w32(mem, 0x0362635cu, 15u);
+    require(!zweinx::runtime::allow_manual_camera_0053031f(mem),
+            "manual camera rotation must be blocked during camera zone transition (0x362635c != 0)");
+    zweinx::runtime::mem_w32(mem, 0x0362635cu, 0u);
+
+    std::cout << "[PASS] ZAST ASTC container + ThreadedRhiBackend FIFO + fast_scene + manual camera gate verified\n";
 }
 
 } // namespace
@@ -549,6 +819,7 @@ int main(int argc, char** argv) {
     test_guest_arena_capacity_and_d3d9_oom_safety();
     test_30hz_subgate_60fps_phase_lock();
     test_deko3d_sampler_and_opaque_draw_policy();
+    test_zast_astc_container_and_threaded_rhi_and_fast_scene();
 
     if (argc < 2) {
         std::cerr << "Usage: " << argv[0] << " <path-to-Zwei-The-Ilvard-Insurrection>\n";
@@ -990,6 +1261,84 @@ int main(int argc, char** argv) {
         assert(std::fabs(zweinx::runtime::mem_rf32(mem, vn_out + 8u) - 0.8f) < 1e-5f);
 
         std::cout << "[PASS] Branchless OOB memory + fastmath NEON/inline helpers\n";
+    }
+
+    // 14. Single-press StickR recenter latch, active player yaw (Ragna/Alwen), and GPU effect/post-process policies.
+    {
+        zweinx::runtime::SwitchCameraStickLatch latch{};
+        // Single 1-frame tap must latch recenter for 24 frames despite brief post-release thumb wobble.
+        assert(latch.update(true, true, 0.35f) == ((1u << 8) | (1u << 9)));
+        for (uint32_t f = 0; f < 8u; ++f) {
+            assert(latch.update(false, false, 0.40f) == ((1u << 8) | (1u << 9)));
+        }
+        for (uint32_t f = 0; f < 16u; ++f) {
+            assert(latch.update(false, false, 0.0f) == ((1u << 8) | (1u << 9)));
+        }
+        assert(latch.update(false, false, 0.0f) == 0u);
+        // Deliberate right-stick push after release guard cancels recenter immediately.
+        assert(latch.update(true, false, 0.0f) == ((1u << 8) | (1u << 9)));
+        for (uint32_t f = 0; f < 8u; ++f) {
+            assert(latch.update(false, false, 0.0f) == ((1u << 8) | (1u << 9)));
+        }
+        assert(latch.update(false, false, 0.75f) == (1u << 9));
+        assert(latch.update(false, false, -0.40f) == (1u << 8));
+
+        zweinx::runtime::GuestArena cam_arena;
+        uint8_t* cam_mem = cam_arena.ptr(zweinx::runtime::GuestArena::kArenaBase);
+        zweinx::runtime::mem_wf32(cam_mem, 0x034a22a4u, 1.25f);
+        zweinx::runtime::mem_wf32(cam_mem, 0x034a22a4u + 0x2490u, -0.75f);
+        zweinx::runtime::mem_w32(cam_mem, 0x02d03674u, 0u);
+        assert(std::fabs(zweinx::runtime::active_player_camera_reset_yaw_005303dd(cam_mem) - (-1.25f)) < 1e-6f);
+        zweinx::runtime::mem_w32(cam_mem, 0x02d03674u, 1u);
+        assert(std::fabs(zweinx::runtime::active_player_camera_reset_yaw_005303dd(cam_mem) - 0.75f) < 1e-6f);
+        zweinx::runtime::mem_w32(cam_mem, 0x02d03674u, 99u);
+        assert(std::fabs(zweinx::runtime::active_player_camera_reset_yaw_005303dd(cam_mem) - (-1.25f)) < 1e-6f);
+
+        // Transparent/blended effect sampler policy drops 4x aniso & trilinear while opaque 3D keeps both.
+        const auto sp_world = zweinx::rhi::compute_deko3d_sampler_policy(false, false, false);
+        assert(sp_world.linear_mip && !sp_world.nearest_mip && sp_world.max_anisotropy == 4.0f);
+        const auto sp_fx = zweinx::rhi::compute_deko3d_sampler_policy(false, false, true);
+        assert(!sp_fx.linear_mip && sp_fx.nearest_mip && sp_fx.max_anisotropy == 1.0f);
+        const auto sp_ui = zweinx::rhi::compute_deko3d_sampler_policy(false, true, true);
+        assert(!sp_ui.linear_mip && !sp_ui.nearest_mip && sp_ui.max_anisotropy == 1.0f);
+
+        // Post-process frag_00..06 opaque detection + REVSUBTRACT no-op discard elimination.
+        zweinx::rhi::Deko3dDrawAlphaState ps_fx{};
+        ps_fx.ps_id = 102u;
+        ps_fx.afunc = 5;
+        ps_fx.aref = 0.0f;
+        ps_fx.v2_alpha_one = true;
+        assert(zweinx::rhi::classify_deko3d_opaque_draw(ps_fx));
+        ps_fx.v2_alpha_one = false;
+        assert(!zweinx::rhi::classify_deko3d_opaque_draw(ps_fx));
+
+        zweinx::rhi::Deko3dDrawAlphaState ps_blur{};
+        ps_blur.ps_id = 100u;
+        ps_blur.afunc = 5;
+        ps_blur.aref = 0.0f;
+        ps_blur.v2_alpha_one = true;
+        ps_blur.tex0_opaque = ps_blur.tex1_opaque = ps_blur.tex2_opaque = ps_blur.tex3_opaque = true;
+        assert(zweinx::rhi::classify_deko3d_opaque_draw(ps_blur));
+        ps_blur.tex2_opaque = false;
+        assert(!zweinx::rhi::classify_deko3d_opaque_draw(ps_blur));
+
+        zweinx::rhi::Deko3dDrawAlphaState rev_sub{};
+        rev_sub.vs_id = 108u;
+        rev_sub.afunc = 5;
+        rev_sub.aref = 0.0f;
+        rev_sub.depth_write = false;
+        rev_sub.blend_enabled = true;
+        rev_sub.blend_src = 5u;
+        rev_sub.blend_dst = 2u;
+        rev_sub.blend_op = 3u; // D3DBLENDOP_REVSUBTRACT: dst - src*a == dst when a==0
+        assert(zweinx::rhi::classify_deko3d_opaque_draw(rev_sub));
+        rev_sub.blend_src = 2u; // ONE/ONE is NOT a no-op when a==0
+        assert(!zweinx::rhi::classify_deko3d_opaque_draw(rev_sub));
+        rev_sub.vs_id = 172u; // Altena waterfall planar-clip guard must stay protected
+        rev_sub.blend_src = 5u;
+        assert(!zweinx::rhi::classify_deko3d_opaque_draw(rev_sub));
+
+        std::cout << "[PASS] StickR latch + active player yaw + Deko3d effect/post-process policies\n";
     }
 
     return 0;

@@ -44,6 +44,7 @@ endif()
 
 add_library(zweinx_core STATIC
     src/packs/packs.cpp
+    src/rhi/rhi_threaded.cpp
     src/runtime/codepage.cpp
     src/runtime/dsound_mixer.cpp
     src/runtime/guest_arena.cpp

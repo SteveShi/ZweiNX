@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/guest_cpu.hpp"
+#include "runtime/recomp_fast_scene.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -945,19 +946,22 @@ inline void fast_sub_00465ac0_dispatch(GuestCtx* __restrict ctx, uint8_t* __rest
     ctx->esp += 4u;
 }
 
-// Native early-out & already-updated tree walker for sub_00465b10, avoiding 11 KiB __chkstk frames on skipped nodes.
+// Native early-out, already-updated, and rigid-node NEON tree walker for sub_00465b10.
+// Avoids 11 KiB __chkstk frames & lifted jumps to sub_0046f631/sub_0046f37b on ~90% of scene nodes.
 inline void fast_sub_00465b10_dispatch(GuestCtx* __restrict ctx, uint8_t* __restrict mem,
                                        HleDispatcher* __restrict hle, RecompFnPtr leaf_fn) {
     const uint32_t orig_esp = ctx->esp;
     const uint32_t root = ctx->ecx;
     uint32_t args[6];
     std::memcpy(args, guest_read_ptr(mem, orig_esp + 4u, sizeof(args)), sizeof(args));
+    const float ref_2b8 = mem_rf32(mem, 0x0059c26cu);
 
     auto walk = [&](auto&& self, uint32_t node, uint32_t a0, uint32_t a1, uint32_t a2,
                     uint32_t a3, uint32_t a4, uint32_t a5) -> void {
         const uint32_t pbc = mem_r32(mem, node + 0xbcu);
         if (pbc != 0u) a3 = mem_r32(mem, pbc);
-        if ((mem_r32(mem, node + 0xacu) & 0x8000u) != 0u) return;
+        const uint32_t flags = mem_r32(mem, node + 0xacu);
+        if ((flags & 0x8000u) != 0u) return;
         const uint8_t is_bone = mem_r8(mem, node + 0x700u);
         if (a4 == 0u && is_bone != 0u) return;
         if (mem_r32(mem, node + 0xa8u) != 0u) {
@@ -970,6 +974,64 @@ inline void fast_sub_00465b10_dispatch(GuestCtx* __restrict ctx, uint8_t* __rest
             }
             return;
         }
+
+        // Fast native rigid-node path: non-bone, no custom controllers, no anim curves, no IK/physics/billboard/skin.
+        bool fast_rigid = (is_bone == 0u) &&
+                          ((flags & 0x4c7001u) == 0u) &&
+                          (((flags & 0x0e00u) == 0u) || ((flags & 0x4000000u) == 0u)) &&
+                          (mem_r32(mem, node + 0x2a8u) == 0u) &&
+                          (mem_r32(mem, node + 0x704u) == 0u);
+        if (fast_rigid) {
+            for (uint32_t k = 6u; k < 12u; ++k) {
+                if (mem_r32(mem, node + 0xc0u + 4u * k) != 0u) {
+                    fast_rigid = false;
+                    break;
+                }
+            }
+        }
+        if (fast_rigid) {
+            mem_w32(mem, 0x02d13f04u, mem_r32(mem, 0x02d13f04u) + 1u);
+            if (mem_rf32(mem, node + 0x2b8u) == ref_2b8) {
+                const float ones[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                std::memcpy(guest_write_ptr(mem, node + 0x2acu, 16u), ones, 16u);
+            }
+            const float zeros[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            std::memcpy(guest_write_ptr(mem, node + 0x2bcu, 16u), zeros, 16u);
+            mem_w32(mem, node + 0x2ccu, a3);
+
+            float local_m[16]{}, parent_m[16]{}, world_m[16]{};
+            const uint32_t key_tbl = mem_r32(mem, node + 0x290u);
+            if (key_tbl != 0u) {
+                const int32_t sa3 = static_cast<int32_t>(a3);
+                uint32_t idx = 0u;
+                if (sa3 < 0) {
+                    const int32_t neg = -sa3;
+                    idx = static_cast<uint32_t>(neg > 15 ? 15 : neg);
+                } else {
+                    const int32_t cnt_m = static_cast<int32_t>(mem_r32(mem, node + 0x294u));
+                    idx = static_cast<uint32_t>((sa3 < cnt_m) ? sa3 : (cnt_m - 1));
+                }
+                std::memcpy(local_m, guest_read_ptr(mem, key_tbl + (idx << 6), 64u), 64u);
+            } else {
+                std::memcpy(local_m, guest_read_ptr(mem, node + 0x1ccu, 64u), 64u);
+            }
+            local_m[12] += mem_rf32(mem, node + 0x298u);
+            local_m[13] += mem_rf32(mem, node + 0x29cu);
+            local_m[14] += mem_rf32(mem, node + 0x2a0u);
+            std::memcpy(parent_m, guest_read_ptr(mem, a0, 64u), 64u);
+            mat4_mul_fast(local_m, parent_m, world_m);
+            std::memcpy(guest_write_ptr(mem, node + 0x24cu, 64u), world_m, 64u);
+            mem_w32(mem, node + 0xa8u, 1u);
+
+            const int32_t cnt = static_cast<int32_t>(mem_r32(mem, node + 0x74cu));
+            for (int32_t i = 0; i < cnt; ++i) {
+                const uint32_t child = mem_r32(mem, node + 0x1750u + 4u * static_cast<uint32_t>(i));
+                self(self, child, node + 0x24cu, a1, a2, a3, a4, a5);
+                if (ctx->halted) return;
+            }
+            return;
+        }
+
         const uint32_t cargs[6] = {a0, a1, a2, a3, a4, a5};
         ctx->esp -= 24u;
         std::memcpy(guest_write_ptr(mem, ctx->esp, 24u), cargs, 24u);

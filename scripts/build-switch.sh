@@ -34,6 +34,7 @@ container run --rm \
     uam -s frag /work/shaders/default_ui.frag -o /work/build-nx/shaders/default_ui_fsh.dksh
     uam -s frag /work/shaders/default_ui_opaque.frag -o /work/build-nx/shaders/default_ui_opaque_fsh.dksh
     uam -s frag /work/shaders/default_ui_fast_opaque.frag -o /work/build-nx/shaders/default_ui_fast_opaque_fsh.dksh
+    uam -s frag /work/shaders/default_ui_fast_cutout.frag -o /work/build-nx/shaders/default_ui_fast_cutout_fsh.dksh
     uam -s frag /work/shaders/mesh_ff.frag -o /work/build-nx/shaders/mesh_ff_fsh.dksh
     uam -s frag /work/shaders/mesh_ff_opaque.frag -o /work/build-nx/shaders/mesh_ff_opaque_fsh.dksh
     uam -s frag /work/shaders/mesh_ff_fast_opaque.frag -o /work/build-nx/shaders/mesh_ff_fast_opaque_fsh.dksh
@@ -63,6 +64,18 @@ container run --rm \
         else
           fail=$((fail + 1))
         fi
+        # Also compile a no-discard opaque variant for fullscreen post-process passes when alpha-test is inactive.
+        python3 - "$f" "/tmp/${base}_opaque.frag" <<'\''PYSH'\''
+import re, sys
+from pathlib import Path
+src = Path(sys.argv[1]).read_text()
+stripped = re.sub(r"\s*int afunc = int\(u_ps_c\[19\]\.x \+ 0\.5\);[\s\S]*?if \(!pass\) discard;\s*\}", "", src, count=1)
+if "early_fragment_tests" not in stripped:
+    stripped = re.sub(r"(#version[^\n]*\n)", r"\1layout(early_fragment_tests) in;\n", stripped, count=1)
+Path(sys.argv[2]).write_text(stripped)
+PYSH
+        uam -s frag "/tmp/${base}_opaque.frag" -o "/work/build-nx/shaders/${base}_opaque_fsh.dksh" || true
+        rm -f "/tmp/${base}_opaque.frag"
       done
       echo "uam compiled shaders: ok=${ok} fail=${fail}"
     fi

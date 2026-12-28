@@ -6,16 +6,19 @@ namespace zweinx::rhi {
 
 struct Deko3dSamplerPolicy {
     bool linear_mip = false;
+    bool nearest_mip = false;
     float lod_bias = 0.0f;
     float max_anisotropy = 1.0f;
 };
 
-inline Deko3dSamplerPolicy compute_deko3d_sampler_policy(bool /*point_filter*/, bool no_mip) noexcept {
-    return Deko3dSamplerPolicy{
-        /*linear_mip=*/!no_mip,
-        /*lod_bias=*/0.0f,
-        /*max_anisotropy=*/no_mip ? 1.0f : 4.0f,
-    };
+inline Deko3dSamplerPolicy compute_deko3d_sampler_policy(bool /*point_filter*/, bool no_mip, bool no_aniso = false) noexcept {
+    if (no_mip) {
+        return Deko3dSamplerPolicy{false, false, 0.0f, 1.0f};
+    }
+    if (no_aniso) {
+        return Deko3dSamplerPolicy{false, true, 0.0f, 1.0f};
+    }
+    return Deko3dSamplerPolicy{true, false, 0.0f, 4.0f};
 }
 
 inline bool is_std_mod_pair(int pk) noexcept {
@@ -37,6 +40,8 @@ inline bool is_planar_clip_vs(uint32_t sid) noexcept {
 }
 
 inline bool is_vs_alpha_guaranteed_one(uint32_t vs_id, bool v2_alpha_one, const float* vs_consts) noexcept {
+    // Fixed-function / UISimple path (vs_id == 0) outputs vColor.a directly from vertex diffuse alpha.
+    if (vs_id == 0u) return v2_alpha_one;
     if (vs_id < 100u || !vs_consts) return false;
     const uint32_t sid = vs_id - 100u;
     if (sid == 9u || sid == 20u || sid == 21u) return true; // oD0.w = v0.w = 1.0 unconditionally
@@ -82,9 +87,41 @@ struct Deko3dDrawAlphaState {
     uint32_t blend_op = 0;
     bool tex0_opaque = false;
     bool tex1_opaque = false;
+    bool tex2_opaque = false;
+    bool tex3_opaque = false;
     bool v2_alpha_one = false;
     const float* vs_consts = nullptr;
 };
+
+inline bool is_output_alpha_guaranteed_one(const Deko3dDrawAlphaState& s) noexcept {
+    if (s.ps_id >= 100u) {
+        if (s.ps_id >= 102u && s.ps_id <= 106u) return s.v2_alpha_one;
+        if (s.ps_id == 100u) {
+            return s.v2_alpha_one && s.tex0_opaque && s.tex1_opaque && s.tex2_opaque && s.tex3_opaque;
+        }
+        return false;
+    }
+    if (s.vs_id >= 100u && is_planar_clip_vs(s.vs_id - 100u)) return false;
+    if (s.s1_cop > 1 && s.s1_aop > 1 && !s.tex1_opaque) return false;
+    const bool vs_a1 = is_vs_alpha_guaranteed_one(s.vs_id, s.v2_alpha_one, s.vs_consts);
+    if (s.s0_aop <= 1) return vs_a1;
+    if (s.s0_aop == 2) {
+        const int a1 = s.s0_apk & 15;
+        if (a1 == 2) return s.tex0_opaque;
+        if (a1 == 0 || a1 == 1) return vs_a1;
+        return false;
+    }
+    if (s.s0_aop == 3) {
+        const int a2 = (s.s0_apk >> 4) & 15;
+        if (a2 == 2) return s.tex0_opaque;
+        if (a2 == 0 || a2 == 1) return vs_a1;
+        return false;
+    }
+    if (s.s0_aop == 4 && is_std_mod_pair(s.s0_apk)) {
+        return s.tex0_opaque && vs_a1;
+    }
+    return false;
+}
 
 inline bool classify_deko3d_opaque_draw(const Deko3dDrawAlphaState& s) noexcept {
     if (s.afunc <= 0 || s.afunc >= 8) return true;
@@ -93,23 +130,14 @@ inline bool classify_deko3d_opaque_draw(const Deko3dDrawAlphaState& s) noexcept 
     if (s.vs_id >= 100u && is_planar_clip_vs(s.vs_id - 100u)) {
         return false;
     }
-    // Only alpha == 0 fragments are exact no-ops under SRCALPHA blend with depth-write disabled.
-    if (s.afunc == 5 && s.aref <= 0.004f && !s.depth_write && s.blend_enabled &&
-        s.blend_src == 5u && (s.blend_dst == 6u || s.blend_dst == 2u) && s.blend_op <= 1u) {
+    // Only alpha == 0 fragments are exact no-ops under SRCALPHA blend (ADD or REVSUBTRACT with dst=ONE) with depth-write disabled.
+    if (s.afunc == 5 && s.aref <= 0.004f && !s.depth_write && s.blend_enabled && s.blend_src == 5u &&
+        (((s.blend_dst == 6u || s.blend_dst == 2u) && s.blend_op <= 1u) ||
+         (s.blend_dst == 2u && s.blend_op == 3u))) {
         return true;
     }
-    if ((s.afunc == 5 || s.afunc == 7) && s.aref <= 0.51f &&
-        (!s.blend_enabled || s.depth_write)) {
-        if (s.tex0_opaque && (s.s1_cop <= 1 || s.s1_aop <= 1 || s.tex1_opaque)) {
-            const bool tex_only_alpha =
-                (s.s0_aop == 2 && (s.s0_apk & 15) == 2) ||
-                (s.s0_aop == 3 && ((s.s0_apk >> 4) & 15) == 2);
-            if (tex_only_alpha) return true;
-            if (s.s0_aop == 4 && is_std_mod_pair(s.s0_apk) &&
-                is_vs_alpha_guaranteed_one(s.vs_id, s.v2_alpha_one, s.vs_consts)) {
-                return true;
-            }
-        }
+    if ((s.afunc == 5 || s.afunc == 7) && s.aref <= 0.99f && is_output_alpha_guaranteed_one(s)) {
+        return true;
     }
     return false;
 }
@@ -122,17 +150,8 @@ inline bool classify_deko3d_disable_opaque_blend(const Deko3dDrawAlphaState& s) 
     if (!(s.blend_src == 5u && s.blend_dst == 6u && s.blend_op <= 1u)) {
         return false;
     }
-    if (!s.depth_write) return false;
-    if (s.vs_id < 100u || s.ps_id >= 100u) return false;
-    const bool tex_only_alpha =
-        (s.s0_aop == 2 && (s.s0_apk & 15) == 2) ||
-        (s.s0_aop == 3 && ((s.s0_apk >> 4) & 15) == 2);
-    const bool std_alpha = (s.s0_aop == 4 && is_std_mod_pair(s.s0_apk)) || tex_only_alpha;
-    if (!std_alpha) return false;
-    if (!s.tex0_opaque) return false;
-    if (s.s1_cop > 1 && s.s1_aop > 1 && !s.tex1_opaque) return false;
-    if (tex_only_alpha) return true;
-    return is_vs_alpha_guaranteed_one(s.vs_id, s.v2_alpha_one, s.vs_consts);
+    // When output alpha is mathematically 1.0, SRCALPHA/INVSRCALPHA ADD is an exact identity in all RGBA channels.
+    return is_output_alpha_guaranteed_one(s);
 }
 
 } // namespace zweinx::rhi

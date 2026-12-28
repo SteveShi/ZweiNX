@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #ifdef __SWITCH__
 #include <switch.h>
@@ -40,6 +41,7 @@ inline uint64_t g_last_tick = 0;
 inline uint64_t g_outer_ticks = 0;
 inline Slot g_slots[kMaxSlots]{};
 
+inline std::mutex g_rt_mtx;
 inline bool g_rt_capture = false;
 inline bool g_rt_captured_ready = false;
 inline uint32_t g_rt_count = 0;
@@ -96,6 +98,7 @@ struct ScopeGuard {
 };
 
 inline void record_rt_switch(uint32_t rt_h, uint32_t w, uint32_t h, uint32_t ds_h, bool custom_vp) {
+    std::lock_guard<std::mutex> lk(g_rt_mtx);
     if (!g_rt_capture || g_rt_count >= kMaxRtEvents) return;
     g_rt_events[g_rt_count++] = RtEvent{rt_h, w, h, ds_h, static_cast<uint8_t>(custom_vp ? 1 : 0)};
 }
@@ -112,9 +115,12 @@ inline void on_frame_end(uint32_t frame_num, uint32_t draws_per_f, bool print_re
         ++g_sampled_frames;
         g_active = false;
     }
-    if (g_rt_capture) {
-        g_rt_capture = false;
-        g_rt_captured_ready = true;
+    {
+        std::lock_guard<std::mutex> lk(g_rt_mtx);
+        if (g_rt_capture) {
+            g_rt_capture = false;
+            g_rt_captured_ready = true;
+        }
     }
 
     if (print_report) {
@@ -139,27 +145,34 @@ inline void on_frame_end(uint32_t frame_num, uint32_t draws_per_f, bool print_re
                             ticks_to_ms(s.incl_ticks) / fdiv,
                             static_cast<double>(s.calls) / fdiv);
             }
-            if (g_rt_captured_ready && g_rt_count > 0) {
-                std::printf("[PROF-RT] (%u switches):", g_rt_count);
-                for (uint32_t i = 0; i < g_rt_count; ++i) {
-                    const RtEvent& e = g_rt_events[i];
-                    std::printf(" [%u:rt=%u(%ux%u) ds=%u vp=%u]", i, e.rt_h, e.w, e.h, e.ds_h, e.custom_vp);
+            {
+                std::lock_guard<std::mutex> lk(g_rt_mtx);
+                if (g_rt_captured_ready && g_rt_count > 0) {
+                    std::printf("[PROF-RT] (%u switches):", g_rt_count);
+                    for (uint32_t i = 0; i < g_rt_count; ++i) {
+                        const RtEvent& e = g_rt_events[i];
+                        std::printf(" [%u:rt=%u(%ux%u) ds=%u vp=%u]", i, e.rt_h, e.w, e.h, e.ds_h, e.custom_vp);
+                    }
+                    std::printf("\n");
                 }
-                std::printf("\n");
             }
             std::fflush(stdout);
         }
-        std::memset(g_slots, 0, sizeof(g_slots));
+        for (auto& s : g_slots) s = Slot{};
         g_sampled_frames = 0;
         g_outer_ticks = 0;
-        g_rt_captured_ready = false;
-        g_rt_count = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_rt_mtx);
+            g_rt_captured_ready = false;
+            g_rt_count = 0;
+        }
     }
 
     if ((frame_num & 15u) == 0u) {
         g_active = true;
         g_cur_id = 0xFFFFu;
         g_last_tick = now_ticks();
+        std::lock_guard<std::mutex> lk(g_rt_mtx);
         if (!g_rt_captured_ready) {
             g_rt_capture = true;
             g_rt_count = 0;

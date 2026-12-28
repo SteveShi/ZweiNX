@@ -1668,12 +1668,15 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
     )
     direct_replace_fns = {
         0x00465ac0: "    (void)hle;\n    fast_sub_00465ac0_dispatch(ctx, mem);",
+        0x00474ae0: "    (void)hle;\n    fast_sub_00474ae0(ctx, mem);",
+        0x00478850: "    (void)hle;\n    fast_sub_00478850(ctx, mem);",
         0x004a70dc: "    fast_sub_004a70dc(ctx, mem, hle);",
         0x004a8a6c: "    fast_sub_004a8a6c(ctx, mem, hle);",
         0x004a8adc: "    fast_sub_004a8adc(ctx, mem, hle);",
         0x004a8b40: "    fast_sub_004a8b40(ctx, mem, hle);",
         0x004a8b78: "    fast_sub_004a8b78(ctx, mem, hle);",
         0x004aa160: "    fast_sub_004aa160_dispatch(ctx, mem, hle, &sub_004a8c2c, &sub_00402410);",
+        0x0053534c: "    fast_sub_0053534c_dispatch(ctx, mem, hle, &sub_0044db00);",
     }
     if fn_va in direct_replace_fns:
         return (
@@ -1684,6 +1687,8 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
         )
     if fn_va == 0x0045a600:
         out_lines = [sig.replace("void sub_0045a600(", "static void sub_0045a600_leaf(")]
+    elif fn_va == 0x00452210:
+        out_lines = [sig.replace("void sub_00452210(", "static void sub_00452210_leaf(")]
     elif fn_va == 0x00465b10:
         out_lines = [sig.replace("void sub_00465b10(", "static void sub_00465b10_leaf(")]
     elif fn_va == 0x00456bb0:
@@ -1702,9 +1707,12 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
         0x0040f790: (0x0040fcd6, 0x0040fe19),
         0x00457960: (0x0045a0dc, 0x00458eee, 0x00458a09, 0x0045a0d1, 0x00459baa),
         0x00494d2c: (0x004a3d41, 0x004a4326, 0x004a4340, 0x004a4443, 0x004a5256, 0x004a5359, 0x004a6149),
+        0x00530220: (0x0053032c, 0x005304cd),
         0x0055b1b0: (0x0055b1c3, 0x0055b22b),
     }
     ref_labels.update(hook_labels.get(fn_va, ()))
+    if fn_va == 0x00483050:
+        out_lines.append("    if (fast_d3d9_try_astc_00483050(ctx, mem, hle)) return;")
     if entry_jump is not None:
         out_lines.append(entry_jump)
     for i, (va_i, mnem_i, ilines_i) in enumerate(per_insn):
@@ -1782,9 +1790,15 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
             out_lines.append("    goto L_004a5359;")
         elif fn_va in (0x0052807d, 0x00528130) and va_i == 0x0052c201:
             out_lines.append("    normalize_30hz_subgate_0052c201(mem);")
+        elif fn_va == 0x00530220 and va_i == 0x0053031f:
+            out_lines.append("    if (allow_manual_camera_0053031f(mem)) goto L_0053032c;")
+            out_lines.append("    goto L_005304cd;")
         if fn_va == 0x00531bc4 and ilines_i and "push32(ctx, mem, 0x00534ec7u); call_recomp(&sub_00418520" in ilines_i[0]:
             out_lines.append("    { PortableTvCameraGuard portable_tv_cam_guard(mem);")
-        if fn_va == 0x00465b10 and ilines_i and "call_recomp(&sub_005620c0" in ilines_i[0]:
+        if fn_va == 0x00530220 and ilines_i and "mem_rf32(mem, uint32_t(0x34a22a4))" in ilines_i[0]:
+            out_lines.append("    ctx->xmm[0].f32[0] = active_player_camera_reset_yaw_005303dd(mem);")
+            out_lines.extend(ilines_i[1:])
+        elif fn_va == 0x00465b10 and ilines_i and "call_recomp(&sub_005620c0" in ilines_i[0]:
             out_lines.append("    ctx->esp = uint32_t(ctx->esp - ctx->eax);")
             out_lines.extend(ilines_i[1:])
         elif fn_va == 0x00494d2c and ilines_i and "hle->dispatch_indirect(*ctx, ct);" in ilines_i[0]:
@@ -1823,6 +1837,15 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
         out_lines.append(f"    ZWEINX_PROF_SCOPE({fn_id}u, 0x{fn_va:08x}u);")
         out_lines.append("    fast_sub_00465b10_dispatch(ctx, mem, hle, &sub_00465b10_leaf);")
         out_lines.append("}")
+    elif fn_va == 0x00452210:
+        out_lines.append("")
+        out_lines.append(sig)
+        out_lines.append(f"    ZWEINX_PROF_SCOPE({fn_id}u, 0x{fn_va:08x}u);")
+        out_lines.append(
+            "    fast_sub_00452210_dispatch(ctx, mem, hle, &sub_00452210_leaf, "
+            "&sub_00493e00, &sub_004ab6d0, &sub_004a70d0, &sub_00494ca0, &sub_004a92a0, &sub_004535fc);"
+        )
+        out_lines.append("}")
     return "\n".join(out_lines) + "\n", lifted, total
 
 
@@ -1855,6 +1878,7 @@ def main():
         '#include "runtime/recomp_fastmath.hpp"',
         '#include "runtime/recomp_fast_collision.hpp"',
         '#include "runtime/recomp_fast_draw.hpp"',
+        '#include "runtime/recomp_fast_scene.hpp"',
         '#include "runtime/recomp_profiler.hpp"',
         "namespace zweinx::recomp {",
         "using namespace zweinx::runtime;",

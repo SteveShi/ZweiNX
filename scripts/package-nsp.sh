@@ -46,6 +46,48 @@ mkdir -p "${WORK_TMP}/control" "${WORK_TMP}/nca" "${WORK_TMP}/temp" "${WORK_TMP}
 mkdir -p "${WORK_TMP}/romfs_base/data" "${WORK_TMP}/romfs_base/bgm" "${WORK_TMP}/romfs_base/wav" "${WORK_TMP}/romfs_base/bin" "${WORK_TMP}/romfs_base/shaders"
 trap 'rm -rf "${WORK_TMP}"' EXIT
 
+ASTC_ENABLED="${ZWEINX_ASTC_TEXTURES:-1}"
+DATA_MOUNT_DIR="${GAME_DIR}/data"
+if [ "${ASTC_ENABLED}" = "1" ]; then
+  ASTC_CACHE_DIR="${ROOT_DIR}/build-nx/astc_cache/data"
+  if [ -x "${ROOT_DIR}/build-nx/tools/iti2astc" ]; then
+    "${ROOT_DIR}/build-nx/tools/iti2astc" "${GAME_DIR}/data" "${ASTC_CACHE_DIR}"
+  elif [ ! -d "${ASTC_CACHE_DIR}" ]; then
+    echo "Missing ${ROOT_DIR}/build-nx/tools/iti2astc and ${ASTC_CACHE_DIR}; set ZWEINX_ASTC_TEXTURES=0 or build tools/iti2astc." >&2
+    exit 1
+  fi
+  DATA_MOUNT_DIR="${WORK_TMP}/romfs_data"
+  python3 - "${GAME_DIR}/data" "${ASTC_CACHE_DIR}" "${DATA_MOUNT_DIR}" <<'PYMERGE'
+import os
+import shutil
+import sys
+from pathlib import Path
+
+src_root, astc_root, dst_root = [Path(p) for p in sys.argv[1:4]]
+astc_used = 0
+orig_used = 0
+for dirpath, _, filenames in os.walk(src_root):
+    rel_dir = Path(dirpath).relative_to(src_root)
+    out_dir = dst_root / rel_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for fn in filenames:
+        rel = rel_dir / fn
+        cand = astc_root / rel
+        if cand.is_file():
+            src = cand
+            astc_used += 1
+        else:
+            src = src_root / rel
+            orig_used += 1
+        dst = out_dir / fn
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+print(f"[package-nsp] Staged RomFS data: {astc_used} ASTC .iti + {orig_used} original files -> {dst_root}")
+PYMERGE
+fi
+
 cp "${ROOT_DIR}/build-nx/exefs/main" "${WORK_TMP}/exefs/main"
 cp "${ROOT_DIR}/build-nx/exefs/main.npdm" "${WORK_TMP}/exefs/main.npdm"
 cp "${GAME_DIR}/ZWEI2PDX9.exe" "${WORK_TMP}/romfs_base/ZWEI2PDX9.exe"
@@ -60,13 +102,14 @@ container run --rm \
   -e "TITLE_ID=${TITLE_ID}" \
   -e "PATCH_TITLE_ID=${PATCH_TITLE_ID}" \
   -e "ZWEINX_VERSION=${VERSION_STR}" \
+  -e "ZWEINX_ASTC_TEXTURES=${ASTC_ENABLED}" \
   -e "GIT_COMMIT=${GIT_COMMIT}" \
   -e "GIT_DIRTY=${GIT_DIRTY}" \
   -v "${ROOT_DIR}:/work" \
   -v "${OUT_DIR}:/out" \
   -v "${KEYS_DIR}:/keys_dir:ro" \
   -v "${WORK_TMP}/romfs_base:/romfs:ro" \
-  -v "${GAME_DIR}/data:/romfs/data:ro" \
+  -v "${DATA_MOUNT_DIR}:/romfs/data:ro" \
   -v "${GAME_DIR}/bgm:/romfs/bgm:ro" \
   -v "${GAME_DIR}/wav:/romfs/wav:ro" \
   -v "${GAME_DIR}/bin:/romfs/bin:ro" \
@@ -215,6 +258,7 @@ manifest = {
     "control_nca": {"name": ctrl_nca.name, "bytes": ctrl_nca.stat().st_size, "sha256": sha256_file(ctrl_nca)},
     "meta_nca": {"name": meta_nca.name, "bytes": meta_nca.stat().st_size, "sha256": sha256_file(meta_nca)},
     "romfs_section_bytes": romfs_section_bytes,
+    "astc_textures": os.environ.get("ZWEINX_ASTC_TEXTURES", "0") == "1",
     "shader_count": len(shader_hashes),
     "shaders": shader_hashes,
 }

@@ -18,7 +18,34 @@ enum class TextureFormat : uint8_t {
     DXT5 = 5,
     D24S8 = 6,
     RGBX8 = 7,
+    ASTC_4x4 = 8,
 };
+
+inline uint32_t calc_full_mip_levels(uint32_t width, uint32_t height) noexcept {
+    uint32_t levels = 1u;
+    uint32_t m = width > height ? width : height;
+    while (m > 1u) {
+        m >>= 1u;
+        ++levels;
+    }
+    return levels;
+}
+
+inline size_t calc_astc4x4_level_bytes(uint32_t width, uint32_t height) noexcept {
+    return static_cast<size_t>((width + 3u) / 4u) * static_cast<size_t>((height + 3u) / 4u) * 16u;
+}
+
+inline size_t calc_astc4x4_mip_bytes(uint32_t width, uint32_t height, uint32_t mip_levels) noexcept {
+    size_t total = 0;
+    uint32_t w = width;
+    uint32_t h = height;
+    for (uint32_t lvl = 0; lvl < mip_levels; ++lvl) {
+        total += calc_astc4x4_level_bytes(w, h);
+        w = w > 1u ? (w >> 1u) : 1u;
+        h = h > 1u ? (h >> 1u) : 1u;
+    }
+    return total;
+}
 
 enum class PrimitiveTopology : uint8_t {
     TriangleList = 0,
@@ -62,6 +89,7 @@ public:
     virtual bool init(uint32_t width, uint32_t height) = 0;
     // OpenGL FBOs place texture v=0 at NDC y=-1 (bottom), whereas Deko3d OriginUpperLeft places v=0 at NDC y=+1 (top).
     virtual bool needs_rtt_y_flip() const { return false; }
+    virtual bool supports_astc() const { return false; }
     virtual void shutdown() = 0;
     virtual void begin_frame() = 0;
     virtual void end_frame_and_present() = 0;
@@ -74,7 +102,19 @@ public:
     virtual void destroy_buffer(BufferHandle h) = 0;
 
     virtual TextureHandle create_texture(uint32_t width, uint32_t height, TextureFormat fmt, bool render_target) = 0;
+    virtual TextureHandle create_texture_mips(uint32_t width, uint32_t height, uint32_t mip_levels,
+                                              TextureFormat fmt, bool opaque_alpha) {
+        (void)mip_levels;
+        const TextureFormat eff = (fmt == TextureFormat::RGBA8 && opaque_alpha) ? TextureFormat::RGBX8 : fmt;
+        return create_texture(width, height, eff, false);
+    }
     virtual void update_texture(TextureHandle h, const void* data, size_t size) = 0;
+    virtual void update_texture_mips(TextureHandle h, const void* data, size_t size,
+                                     uint32_t mip_levels, bool all_pixels_opaque) {
+        (void)mip_levels;
+        (void)all_pixels_opaque;
+        update_texture(h, data, size);
+    }
     virtual bool read_texture(TextureHandle h, uint8_t* rgba_out, size_t size) {
         (void)h; (void)rgba_out; (void)size; return false;
     }
