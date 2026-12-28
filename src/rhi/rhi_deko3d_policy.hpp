@@ -21,6 +21,14 @@ inline Deko3dSamplerPolicy compute_deko3d_sampler_policy(bool /*point_filter*/, 
     return Deko3dSamplerPolicy{true, false, 0.0f, 4.0f};
 }
 
+// libdeko3d's dkImageLayoutInitialize picks tileH=1 (2 GOBs) for 6..8 block rows (e.g. 32x32 ASTC/BCn),
+// while calcLevelOffset shrinks lvl0 to tileH=0 (1 GOB) and under-reports layout.getSize() by 2x.
+inline bool should_force_deko3d_one_gob_tile(uint32_t height, bool is_block_4x4, bool render_target) noexcept {
+    if (render_target || height == 0u) return false;
+    const uint32_t block_h = is_block_4x4 ? ((height + 3u) / 4u) : height;
+    return block_h <= 8u;
+}
+
 inline bool is_std_mod_pair(int pk) noexcept {
     const int a1 = pk & 15;
     const int a2 = (pk >> 4) & 15;

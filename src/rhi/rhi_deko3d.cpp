@@ -1611,16 +1611,19 @@ TextureHandle Deko3dBackend::create_texture_impl(uint32_t width, uint32_t height
     dk::ImageLayout layout;
     uint32_t img_flags = (is_bcn || is_astc) ? 0u : static_cast<uint32_t>(DkImageFlags_Usage2DEngine);
     if (render_target) img_flags |= DkImageFlags_UsageRender | DkImageFlags_HwCompression;
+    const bool force_one_gob = should_force_deko3d_one_gob_tile(height, is_bcn || is_astc, render_target);
+    if (force_one_gob) img_flags |= DkImageFlags_CustomTileSize;
     const uint32_t max_mips = calc_mip_levels(width, height, render_target);
     const uint32_t mip_levels = is_bcn
         ? 1u
         : (is_astc ? std::clamp(req_mips ? req_mips : 1u, 1u, max_mips) : max_mips);
-    dk::ImageLayoutMaker{device_}
-        .setFlags(img_flags)
+    dk::ImageLayoutMaker layout_maker{device_};
+    layout_maker.setFlags(img_flags)
         .setFormat(dk_fmt)
         .setDimensions(width, height)
-        .setMipLevels(mip_levels)
-        .initialize(layout);
+        .setMipLevels(mip_levels);
+    if (force_one_gob) layout_maker.setTileSize(DkTileSize_OneGob);
+    layout_maker.initialize(layout);
 
     const uint32_t align = std::max<uint32_t>(static_cast<uint32_t>(layout.getAlignment()), 256u);
     const uint32_t sz = static_cast<uint32_t>(layout.getSize());

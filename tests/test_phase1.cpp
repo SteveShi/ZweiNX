@@ -576,6 +576,24 @@ void test_deko3d_sampler_and_opaque_draw_policy() {
     require(zweinx::rhi::classify_deko3d_disable_opaque_blend(ui),
             "UiSimple SELECTARG1=DIFFUSE with v2_alpha_one=true must disable redundant blend");
 
+    // 7. libdeko3d tileH=1 vs calcLevelOffset tileH=0 workaround for <=8 block rows (32x32 ASTC/BCn, <=8px RGBA8).
+    require(zweinx::rhi::should_force_deko3d_one_gob_tile(32u, true, false),
+            "32x32 ASTC/BCn (8 block rows) must force DkTileSize_OneGob");
+    require(zweinx::rhi::should_force_deko3d_one_gob_tile(24u, true, false),
+            "24px-tall ASTC/BCn (6 block rows) must force DkTileSize_OneGob");
+    require(zweinx::rhi::should_force_deko3d_one_gob_tile(28u, true, false),
+            "28px-tall ASTC/BCn (7 block rows) must force DkTileSize_OneGob");
+    require(!zweinx::rhi::should_force_deko3d_one_gob_tile(64u, true, false),
+            "64x64 ASTC/BCn (16 block rows) should keep automatic tile size");
+    require(!zweinx::rhi::should_force_deko3d_one_gob_tile(128u, true, false),
+            "128x128 ASTC/BCn should keep automatic tile size");
+    require(zweinx::rhi::should_force_deko3d_one_gob_tile(8u, false, false),
+            "8px-tall uncompressed texture (8 rows) must force DkTileSize_OneGob");
+    require(!zweinx::rhi::should_force_deko3d_one_gob_tile(32u, false, false),
+            "32px-tall uncompressed texture should keep automatic tile size");
+    require(!zweinx::rhi::should_force_deko3d_one_gob_tile(32u, true, true),
+            "render targets must not force DkTileSize_OneGob");
+
     std::cout << "[PASS] Deko3D sampler + opaque-draw / planar-clip / VS-alpha policy verified\n";
 }
 
