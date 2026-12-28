@@ -357,18 +357,15 @@ int main(int, char**) {
                 static_cast<unsigned long long>(total_mem / (1024ull * 1024ull)),
                 static_cast<unsigned long long>(used_mem / (1024ull * 1024ull)),
                 nxlink_fd);
-    static constexpr u32 kTargetCpuHz = 1224000000u;
     static constexpr u32 kTargetGpuHandheldHz = 460800000u;
     static constexpr u32 kTargetEmcHz = 1600000000u;
     static constexpr u32 kApmCfgHandheldBoost = 0x92220007u; // Cpu1020MhzGpu460MhzEmc1600Mhz
     struct SystemClockGuard {
         bool initialized = false;
         bool apm_changed = false;
-        bool cpu_clk_changed = false;
         bool gpu_clk_changed = false;
         bool emc_clk_changed = false;
         u32 orig_pcfg_norm = 0;
-        u32 orig_cpu_hz = 1020000000u;
         u32 orig_gpu_hz = 307200000u;
         u32 orig_emc_hz = 1331200000u;
         AppletHookCookie hook_cookie{};
@@ -399,10 +396,9 @@ int main(int, char**) {
         void apply_target_clocks(const char* reason) {
             ApmPerformanceMode pm = ApmPerformanceMode_Invalid;
             u32 pcfg_norm = 0, pcfg_boost = 0;
-            u32 cpu_hz = 0, cpu_hz_after = 0, gpu_hz = 0, gpu_hz_after = 0, emc_hz = 0, emc_hz_after = 0;
-            Result rc_apm = 0, rc_cpu = 0, rc_gpu = 0, rc_emc = 0;
+            u32 cpu_hz = 0, gpu_hz = 0, gpu_hz_after = 0, emc_hz = 0, emc_hz_after = 0;
+            Result rc_apm = 0, rc_gpu = 0, rc_emc = 0;
 
-            // Apply APM profile before clkrst so APM does not clobber CPU back down to 1020 MHz.
             if (R_SUCCEEDED(apmInitialize())) {
                 apmGetPerformanceMode(&pm);
                 apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &pcfg_norm);
@@ -421,14 +417,6 @@ int main(int, char**) {
                 ClkrstSession s_cpu{}, s_gpu{}, s_emc{};
                 if (R_SUCCEEDED(clkrstOpenSession(&s_cpu, PcvModuleId_CpuBus, 3))) {
                     clkrstGetClockRate(&s_cpu, &cpu_hz);
-                    if (!initialized && cpu_hz > 0u && cpu_hz <= 1020000000u) {
-                        orig_cpu_hz = cpu_hz;
-                    }
-                    if (cpu_hz > 0u && cpu_hz < kTargetCpuHz) {
-                        rc_cpu = clkrstSetClockRate(&s_cpu, kTargetCpuHz);
-                        if (R_SUCCEEDED(rc_cpu)) cpu_clk_changed = true;
-                    }
-                    clkrstGetClockRate(&s_cpu, &cpu_hz_after);
                     clkrstCloseSession(&s_cpu);
                 }
                 if (R_SUCCEEDED(clkrstOpenSession(&s_gpu, PcvModuleId_GPU, 3))) {
@@ -458,11 +446,10 @@ int main(int, char**) {
                 clkrstExit();
             }
             initialized = true;
-            trace_stage(10, "Clocks[%s] | pm=%d cfgNorm=0x%08X(apmRc=0x%X) cfgBoost=0x%08X cpu=%.1f->%.1fMHz(rc=0x%X) gpu=%.1f->%.1fMHz(rc=0x%X) emc=%.1f->%.1fMHz(rc=0x%X)",
+            trace_stage(10, "Clocks[%s] | pm=%d cfgNorm=0x%08X(apmRc=0x%X) cfgBoost=0x%08X cpu=%.1fMHz(stock) gpu=%.1f->%.1fMHz(rc=0x%X) emc=%.1f->%.1fMHz(rc=0x%X)",
                         reason, static_cast<int>(pm), pcfg_norm, static_cast<unsigned int>(rc_apm),
                         pcfg_boost,
-                        static_cast<double>(cpu_hz) * 1e-6, static_cast<double>(cpu_hz_after) * 1e-6,
-                        static_cast<unsigned int>(rc_cpu),
+                        static_cast<double>(cpu_hz) * 1e-6,
                         static_cast<double>(gpu_hz) * 1e-6, static_cast<double>(gpu_hz_after) * 1e-6,
                         static_cast<unsigned int>(rc_gpu),
                         static_cast<double>(emc_hz) * 1e-6, static_cast<double>(emc_hz_after) * 1e-6,
@@ -474,14 +461,7 @@ int main(int, char**) {
                 appletUnhook(&hook_cookie);
                 hook_registered = false;
             }
-            if ((cpu_clk_changed || gpu_clk_changed || emc_clk_changed) && R_SUCCEEDED(clkrstInitialize())) {
-                if (cpu_clk_changed && orig_cpu_hz > 0u) {
-                    ClkrstSession s_cpu{};
-                    if (R_SUCCEEDED(clkrstOpenSession(&s_cpu, PcvModuleId_CpuBus, 3))) {
-                        clkrstSetClockRate(&s_cpu, orig_cpu_hz);
-                        clkrstCloseSession(&s_cpu);
-                    }
-                }
+            if ((gpu_clk_changed || emc_clk_changed) && R_SUCCEEDED(clkrstInitialize())) {
                 if (gpu_clk_changed && orig_gpu_hz > 0u) {
                     ClkrstSession s_gpu{};
                     if (R_SUCCEEDED(clkrstOpenSession(&s_gpu, PcvModuleId_GPU, 3))) {
