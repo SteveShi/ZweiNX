@@ -1516,7 +1516,8 @@ bool Win32Hle::dispatch_packs_stub(runtime::GuestCtx& ctx, uint32_t stub_va) {
         uint32_t ok = 0;
         if (const auto resolved = vfs_.resolve(gpath)) {
             packs::ZastTexture zast;
-            if (d3d9_.rhi_supports_astc() && rgb_va != 0u && packs::bmp_load_iti_zast(*resolved, zast)) {
+            const bool tex4_downsample = (runtime::mem_r32(mem, 0x02d03564u) != 0u);
+            if (!tex4_downsample && d3d9_.rhi_supports_astc() && rgb_va != 0u && packs::bmp_load_iti_zast(*resolved, zast)) {
                 d3d9_.register_pending_astc(rgb_va, alpha_va, std::move(zast));
                 ok = 1;
             } else {

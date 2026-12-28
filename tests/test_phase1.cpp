@@ -642,6 +642,9 @@ void test_zast_astc_container_and_threaded_rhi_and_fast_scene() {
         uint32_t last_mips = 0;
         bool last_opaque = false;
         size_t last_mip_bytes = 0;
+        zweinx::rhi::TextureHandle last_astc_handle = 0;
+        zweinx::rhi::TextureHandle last_bound_tex = 0;
+        std::vector<zweinx::rhi::TextureHandle> destroyed_textures;
 
         bool init(uint32_t, uint32_t) override { log.push_back("init"); return true; }
         bool supports_astc() const override { return true; }
@@ -662,7 +665,8 @@ void test_zast_astc_container_and_threaded_rhi_and_fast_scene() {
             last_mips = mips_in;
             last_opaque = opaque;
             log.push_back("create_astc");
-            return next_tex++;
+            last_astc_handle = next_tex++;
+            return last_astc_handle;
         }
         void update_texture(zweinx::rhi::TextureHandle, const void*, size_t) override {}
         void update_texture_mips(zweinx::rhi::TextureHandle, const void*, size_t sz,
@@ -673,7 +677,7 @@ void test_zast_astc_container_and_threaded_rhi_and_fast_scene() {
             log.push_back("up_astc");
         }
         bool read_texture(zweinx::rhi::TextureHandle, uint8_t*, size_t) override { return false; }
-        void destroy_texture(zweinx::rhi::TextureHandle) override {}
+        void destroy_texture(zweinx::rhi::TextureHandle h) override { destroyed_textures.push_back(h); }
         void set_render_target(zweinx::rhi::TextureHandle, zweinx::rhi::TextureHandle) override {}
         zweinx::rhi::ShaderHandle load_shader_pair(uint32_t, uint32_t) override { return 1u; }
         void bind_shaders(zweinx::rhi::ShaderHandle) override {}
@@ -682,7 +686,7 @@ void test_zast_astc_container_and_threaded_rhi_and_fast_scene() {
         void set_blend_state(const zweinx::rhi::BlendState&) override {}
         void set_depth_state(const zweinx::rhi::DepthState&) override {}
         void set_cull_mode(uint8_t, bool) override {}
-        void bind_texture(uint32_t, zweinx::rhi::TextureHandle) override {}
+        void bind_texture(uint32_t, zweinx::rhi::TextureHandle h) override { last_bound_tex = h; }
         void set_sampler_wrap(uint32_t, uint8_t, uint8_t) override {}
         void set_sampler_filter(uint32_t, bool, bool) override {}
         void draw_indexed(zweinx::rhi::PrimitiveTopology, zweinx::rhi::BufferHandle, uint32_t,
@@ -716,24 +720,82 @@ void test_zast_astc_container_and_threaded_rhi_and_fast_scene() {
     // Test D3D9Hle::try_create_astc_texture_00483050 end-to-end through ThreadedRhiBackend.
     zweinx::runtime::GuestArena arena;
     uint8_t* mem = arena.ptr(zweinx::runtime::GuestArena::kArenaBase);
+    zweinx::runtime::Vfs vfs;
     zweinx::hle::D3D9Hle d3d9(arena, &threaded);
-    const uint32_t fake_dev = arena.guest_heap_alloc(64u, 16u);
+    zweinx::hle::Win32Hle win32(arena, vfs, d3d9);
+    zweinx::runtime::GuestCtx com_ctx{};
+    com_ctx.esp = zweinx::runtime::GuestArena::kStackTop - 0x400u;
+    auto call_com = [&](uint32_t obj_va, uint32_t slot, std::initializer_list<uint32_t> args) -> uint32_t {
+        const uint32_t vtbl = zweinx::runtime::mem_r32(mem, obj_va);
+        const uint32_t fn_va = zweinx::runtime::mem_r32(mem, vtbl + slot * 4u);
+        std::vector<uint32_t> a(args);
+        for (auto it = a.rbegin(); it != a.rend(); ++it) {
+            zweinx::runtime::push32(&com_ctx, mem, *it);
+        }
+        zweinx::runtime::push32(&com_ctx, mem, obj_va);
+        zweinx::runtime::push32(&com_ctx, mem, 0x00401000u);
+        win32.dispatch_indirect(com_ctx, fn_va);
+        return com_ctx.eax;
+    };
+    const uint32_t d3d_va = d3d9.create_d3d9(32u);
+    const uint32_t pp_va = arena.guest_heap_alloc(64u, 16u);
+    const uint32_t com_out_va = arena.guest_heap_alloc(16u, 16u);
+    zweinx::runtime::mem_w32(mem, pp_va + 0u, 1280u);
+    zweinx::runtime::mem_w32(mem, pp_va + 4u, 720u);
+    require(call_com(d3d_va, 16u, {0u, 1u, 0u, 0u, pp_va, com_out_va}) == 0u, "CreateDevice failed");
+    const uint32_t dev_va = zweinx::runtime::mem_r32(mem, com_out_va);
     const uint32_t tex_obj = arena.guest_heap_alloc(64u, 16u);
     const uint32_t rgb_va = arena.guest_heap_alloc(64u, 16u);
     const uint32_t alpha_va = arena.guest_heap_alloc(64u, 16u);
-    zweinx::runtime::mem_w32(mem, 0x02d8b5ccu, fake_dev);
+    zweinx::runtime::mem_w32(mem, 0x02d8b5ccu, dev_va);
     zweinx::runtime::mem_w32(mem, 0x005d8990u, 2u);
     d3d9.register_pending_astc(rgb_va, alpha_va, std::move(decoded));
     require(d3d9.try_create_astc_texture_00483050(mem, tex_obj, 8u, 8u, rgb_va, alpha_va, 1u),
             "try_create_astc_texture_00483050 must succeed for registered ZAST texture");
     threaded.flush();
-    require(zweinx::runtime::mem_r32(mem, tex_obj + 0x00u) != 0u, "tex_obj+0x00 must hold created COM texture");
+    const uint32_t astc_va = zweinx::runtime::mem_r32(mem, tex_obj + 0x00u);
+    const uint32_t slot_idx = zweinx::runtime::mem_r32(mem, tex_obj + 0x14u);
+    require(astc_va != 0u && slot_idx < 0x640u, "tex_obj+0x00 and slot_idx must be valid");
+    require(zweinx::runtime::mem_r32(mem, 0x02d89b60u + 4u * slot_idx) == astc_va,
+            "VRAM cache slot 0x02d89b60[slot] must be pre-populated with the ASTC COM texture");
+    require(zweinx::runtime::mem_r32(mem, 0x02d88260u + 4u * slot_idx) == expected_bytes &&
+                zweinx::runtime::mem_r32(mem, 0x02d8b820u) == expected_bytes,
+            "VRAM cache byte accounting must match ASTC mip payload size");
     require(zweinx::runtime::mem_r32(mem, tex_obj + 0x08u) == 8u &&
                 zweinx::runtime::mem_r32(mem, tex_obj + 0x0cu) == 8u,
             "tex_obj width/height must be populated");
     require(zweinx::runtime::mem_r32(mem, tex_obj + 0x1cu) == 212u, "tex_obj fmt_code must match sub_00483050");
     require(rec_ptr->last_mips == 4u && rec_ptr->last_opaque && rec_ptr->last_mip_bytes == expected_bytes,
             "ASTC mip chain must reach backend through ThreadedRhiBackend");
+    const auto astc_rh = rec_ptr->last_astc_handle;
+
+    // Simulate LRU eviction of 0x02d89b60[slot] (Release #1), then binder slow-path
+    // CreateTexture(D3DPOOL_DEFAULT) + UpdateTexture(astc_va, dst_va) + SetTexture(0, dst_va).
+    require(call_com(astc_va, 2u, {}) == 1u, "Eviction Release must drop ref_count from 2 to 1 without freeing ASTC");
+    threaded.flush();
+    require(rec_ptr->destroyed_textures.empty(), "ASTC RHI texture must stay alive after cache-slot eviction");
+
+    require(call_com(dev_va, 23u, {8u, 8u, 4u, 0u, 21u, 0u, com_out_va, 0u}) == 0u,
+            "Binder CreateTexture(D3DPOOL_DEFAULT) failed");
+    const uint32_t dst_va = zweinx::runtime::mem_r32(mem, com_out_va);
+    require(dst_va != 0u && dst_va != astc_va, "CreateTexture must allocate distinct dst COM texture");
+    require(call_com(dev_va, 31u, {astc_va, dst_va}) == 0u, "UpdateTexture(ASTC -> dst) failed");
+    d3d9.set_texture_fast(0u, dst_va);
+    threaded.flush();
+    require(rec_ptr->last_bound_tex == astc_rh,
+            "UpdateTexture(ASTC -> dst) must adopt the ASTC RHI texture handle on dst");
+    require(rec_ptr->destroyed_textures.size() == 1u && rec_ptr->destroyed_textures[0] != astc_rh,
+            "UpdateTexture(ASTC -> dst) must destroy the discarded empty RGBA8 texture");
+
+    // Simulate sub_00483f20 teardown: Release(dst_va) then Release(astc_va).
+    require(call_com(dst_va, 2u, {}) == 0u, "Release(dst_va) must drop dst refcount to 0");
+    threaded.flush();
+    require(rec_ptr->destroyed_textures.size() == 1u,
+            "Releasing dst_va alone must keep shared ASTC RHI texture alive while astc_va holds a ref");
+    require(call_com(astc_va, 2u, {}) == 0u, "Release(astc_va) must drop final refcount to 0");
+    threaded.flush();
+    require(rec_ptr->destroyed_textures.size() == 2u && rec_ptr->destroyed_textures[1] == astc_rh,
+            "Final Release must destroy the shared ASTC RHI texture exactly once");
     threaded.shutdown();
 
     // 3. Native scene helpers: fast_sub_00478850 (scale extract) & fast_sub_00474ae0 (frustum sphere test).

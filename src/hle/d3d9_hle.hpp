@@ -103,6 +103,7 @@ private:
     ComObject* lookup_obj(uint32_t va);
     ComObject& resolve_surface_target(ComObject& obj);
     void downgrade_bcn_to_rgba8(ComObject& target);
+    void adopt_astc_texture(uint32_t src_va, uint32_t dst_va);
     uint32_t alloc_com_object(ComKind kind, uint32_t vtable_slots);
     uint32_t release_com_object(uint32_t va);
     uint32_t vtable_for(ComKind kind, uint32_t slots);

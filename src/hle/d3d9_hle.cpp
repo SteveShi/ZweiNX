@@ -293,6 +293,52 @@ void D3D9Hle::downgrade_bcn_to_rgba8(ComObject& target) {
     }
 }
 
+void D3D9Hle::adopt_astc_texture(uint32_t src_va, uint32_t dst_va) {
+    ComObject* s = lookup_obj(src_va);
+    ComObject* d = lookup_obj(dst_va);
+    if (!s || !d || s->fmt != rhi::TextureFormat::ASTC_4x4 || s->rhi_handle == 0u) return;
+    const uint32_t root_va = s->parent_tex_va ? s->parent_tex_va : s->guest_va;
+    if (root_va == d->guest_va || d->parent_tex_va == root_va) return;
+
+    if (d->parent_tex_va != 0u) {
+        const uint32_t old_parent = d->parent_tex_va;
+        d->parent_tex_va = 0u;
+        d->rhi_handle = 0u;
+        release_com_object(old_parent);
+        d = lookup_obj(dst_va);
+        if (!d) return;
+    } else if (rhi_ && d->rhi_handle != 0u) {
+        rhi_->destroy_texture(d->rhi_handle);
+        d->rhi_handle = 0u;
+    }
+
+    ComObject* root = lookup_obj(root_va);
+    if (!root || root->rhi_handle == 0u) return;
+    ++root->ref_count;
+    d->parent_tex_va = root_va;
+    d->rhi_handle = root->rhi_handle;
+    d->fmt = root->fmt;
+    d->d3d_fmt = root->d3d_fmt;
+    d->width = root->width;
+    d->height = root->height;
+    d->byte_size = root->byte_size;
+    d->rgba_cache.clear();
+    d->dxt_cache.clear();
+    for (auto& o : objects_) {
+        if (o.alive && o.parent_tex_va == d->guest_va) {
+            o.rhi_handle = d->rhi_handle;
+            o.fmt = d->fmt;
+        }
+    }
+    if (rhi_) {
+        for (uint32_t st = 0; st < bound_tex_va_.size(); ++st) {
+            if (bound_tex_va_[st] == d->guest_va) {
+                rhi_->bind_texture(st, d->rhi_handle);
+            }
+        }
+    }
+}
+
 uint32_t D3D9Hle::vtable_for(ComKind kind, uint32_t slots) {
     const auto key = static_cast<uint8_t>(kind);
     auto it = vtables_.find(key);
@@ -1237,7 +1283,9 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             if (s_raw && d_raw) {
                 ComObject& s = resolve_surface_target(*s_raw);
                 ComObject& d = resolve_surface_target(*d_raw);
-                if (!s.dxt_cache.empty()) {
+                if (s.fmt == rhi::TextureFormat::ASTC_4x4 && s.rhi_handle != 0u) {
+                    adopt_astc_texture(s.guest_va, d.guest_va);
+                } else if (!s.dxt_cache.empty()) {
                     const bool same_bcn = (s.d3d_fmt == d.d3d_fmt && s.width == d.width && s.height == d.height &&
                                            (d.fmt == rhi::TextureFormat::DXT1 || d.fmt == rhi::TextureFormat::DXT3 || d.fmt == rhi::TextureFormat::DXT5));
                     if (same_bcn) {
@@ -1262,7 +1310,9 @@ void D3D9Hle::handle_device(runtime::GuestCtx& ctx, ComObject& /*obj*/, uint32_t
             ComObject* s = lookup_obj(arg_u32(arena_, ctx, 1));
             ComObject* d = lookup_obj(arg_u32(arena_, ctx, 2));
             if (s && d) {
-                if (!s->dxt_cache.empty()) {
+                if (s->fmt == rhi::TextureFormat::ASTC_4x4 && s->rhi_handle != 0u) {
+                    adopt_astc_texture(s->guest_va, d->guest_va);
+                } else if (!s->dxt_cache.empty()) {
                     const bool same_bcn = (s->d3d_fmt == d->d3d_fmt && s->width == d->width && s->height == d->height &&
                                            (d->fmt == rhi::TextureFormat::DXT1 || d->fmt == rhi::TextureFormat::DXT3 || d->fmt == rhi::TextureFormat::DXT5));
                     if (same_bcn) {
@@ -2482,6 +2532,17 @@ bool D3D9Hle::try_create_astc_texture_00483050(uint8_t* mem, uint32_t tex_obj_va
         }
     }
     runtime::mem_w32(mem, tex_obj_va + 0x14u, slot_idx);
+    if (slot_idx < 0x640u) {
+        // Pre-populate the game's D3DPOOL_DEFAULT VRAM slot so 3D binders
+        // (sub_004823f0 / sub_00482cc0 / sub_00493070) bind the ASTC texture
+        // directly instead of allocating a redundant RGBA8 copy + UpdateTexture.
+        ++tobj.ref_count;
+        const uint32_t accounted_bytes = static_cast<uint32_t>(zast.mip_data.size());
+        runtime::mem_w32(mem, 0x02d89b60u + 4u * slot_idx, tex_va);
+        runtime::mem_w32(mem, 0x02d88260u + 4u * slot_idx, accounted_bytes);
+        runtime::mem_w32(mem, 0x02d86960u + 4u * slot_idx, 0u);
+        runtime::mem_w32(mem, 0x02d8b820u, runtime::mem_r32(mem, 0x02d8b820u) + accounted_bytes);
+    }
     return true;
 }
 
