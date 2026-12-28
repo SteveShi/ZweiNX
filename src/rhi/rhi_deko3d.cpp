@@ -880,10 +880,13 @@ bool Deko3dBackend::init(uint32_t width, uint32_t height) {
         static_cast<uint8_t*>(desc_memblock_.getCpuAddr()) + sampler_set_offset_);
     for (uint32_t si = 0; si < kMaxSamplers; ++si) {
         dk::Sampler s;
-        const DkFilter flt = (si & 16u) ? DkFilter_Nearest : DkFilter_Linear;
+        const bool point_filter = (si & 16u) != 0u;
+        const DkFilter flt = point_filter ? DkFilter_Nearest : DkFilter_Linear;
         const bool no_mip = (si & 32u) != 0u;
-        s.setFilter(flt, flt, no_mip ? DkMipFilter_None : DkMipFilter_Nearest);
-        s.setLodBias(no_mip ? 0.0f : -0.5f);
+        const Deko3dSamplerPolicy sp = compute_deko3d_sampler_policy(point_filter, no_mip);
+        s.setFilter(flt, flt, sp.linear_mip ? DkMipFilter_Linear : DkMipFilter_None);
+        s.setLodBias(sp.lod_bias);
+        s.setMaxAnisotropy(sp.max_anisotropy);
         s.setWrapMode(map_wrap_bits(si & 3u),
                       map_wrap_bits((si >> 2) & 3u),
                       DkWrapMode_Repeat);
@@ -1782,119 +1785,40 @@ ShaderHandle Deko3dBackend::load_shader_pair(uint32_t vs_id, uint32_t ps_id) {
     return (ok_vs << 16) | ok_ps;
 }
 
-static bool is_std_mod_pair(int pk) {
-    const int a1 = pk & 15;
-    const int a2 = (pk >> 4) & 15;
-    return (a1 == 2 && (a2 == 0 || a2 == 1)) || ((a1 == 0 || a1 == 1) && a2 == 2);
+Deko3dDrawAlphaState Deko3dBackend::build_draw_alpha_state(BufferHandle vb) const {
+    const uint32_t th0 = bound_tex_[0];
+    const uint32_t th1 = bound_tex_[1];
+    Deko3dDrawAlphaState st{};
+    st.vs_id = active_shader_pair_ >> 16;
+    st.ps_id = active_shader_pair_ & 0xffffu;
+    st.afunc = static_cast<int>(ps_consts_[19u * 4u + 0u] + 0.5f);
+    st.aref = ps_consts_[19u * 4u + 1u];
+    st.s0_aop = static_cast<int>(ps_consts_[17u * 4u + 1u] + 0.5f);
+    st.s0_apk = static_cast<int>(ps_consts_[17u * 4u + 3u] + 0.5f);
+    st.s1_cop = static_cast<int>(ps_consts_[19u * 4u + 2u] + 0.5f);
+    st.s1_aop = static_cast<int>(ps_consts_[18u * 4u + 3u] + 0.5f);
+    st.depth_write = current_depth_.write_enabled;
+    st.blend_enabled = current_blend_.enabled;
+    st.blend_src = current_blend_.src_factor;
+    st.blend_dst = current_blend_.dst_factor;
+    st.blend_op = current_blend_.op;
+    st.tex0_opaque = (th0 == 0) ||
+        (th0 < textures_.size() && textures_[th0].alive &&
+         (textures_[th0].opaque_alpha || textures_[th0].all_pixels_opaque));
+    st.tex1_opaque = (th1 == 0) ||
+        (th1 < textures_.size() && textures_[th1].alive &&
+         (textures_[th1].opaque_alpha || textures_[th1].all_pixels_opaque));
+    st.v2_alpha_one = (vb != 0 && vb < buffers_.size() && buffers_[vb].all_v2_alpha_one);
+    st.vs_consts = vs_consts_.data();
+    return st;
 }
 
-static bool is_planar_clip_vs(uint32_t sid) {
-    switch (sid) {
-        case 13u: case 15u: case 18u:
-        case 36u: case 37u: case 38u: case 42u: case 48u: case 49u:
-        case 51u: case 53u: case 55u: case 57u: case 59u: case 62u: case 63u: case 68u:
-        case 69u: case 70u: case 71u: case 72u:
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool Deko3dBackend::is_opaque_draw() const {
-    const int afunc = static_cast<int>(ps_consts_[19u * 4u + 0u] + 0.5f);
-    if (afunc <= 0 || afunc >= 8) return true;
-    const float aref = ps_consts_[19u * 4u + 1u];
-    if (afunc == 7 && aref <= 0.001f) return true;
-    // With depth-write disabled and zero-preserving alpha blend, near-zero alpha fragments leave color and depth untouched.
-    if (afunc == 5 && aref <= 0.07f && !current_depth_.write_enabled && current_blend_.enabled &&
-        current_blend_.src_factor == 5u &&
-        (current_blend_.dst_factor == 6u || current_blend_.dst_factor == 2u) &&
-        current_blend_.op <= 1u) {
-        return true;
-    }
-    // Vertex-alpha clip/fade shaders (projective shadow height clip, water plane clip, distance fade) rely on alpha test.
-    const uint32_t vs_id = active_shader_pair_ >> 16;
-    if (vs_id >= 100u && is_planar_clip_vs(vs_id - 100u)) {
-        return false;
-    }
-    if ((afunc == 5 || afunc == 7) && aref <= 0.51f &&
-        (!current_blend_.enabled || current_depth_.write_enabled)) {
-        const uint32_t th0 = bound_tex_[0];
-        const bool tex0_opaque = (th0 == 0) ||
-            (th0 < textures_.size() && textures_[th0].alive &&
-             (textures_[th0].opaque_alpha || textures_[th0].all_pixels_opaque));
-        if (tex0_opaque) {
-            const int s1_cop = static_cast<int>(ps_consts_[19u * 4u + 2u] + 0.5f);
-            const int s1_aop = static_cast<int>(ps_consts_[18u * 4u + 3u] + 0.5f);
-            if (s1_cop <= 1 || s1_aop <= 1) return true;
-            const uint32_t th1 = bound_tex_[1];
-            if (th1 == 0 || (th1 < textures_.size() && textures_[th1].alive &&
-                             (textures_[th1].opaque_alpha || textures_[th1].all_pixels_opaque))) {
-                return true;
-            }
-        }
-    }
-    return false;
+bool Deko3dBackend::is_opaque_draw(BufferHandle vb) const {
+    return classify_deko3d_opaque_draw(build_draw_alpha_state(vb));
 }
 
 bool Deko3dBackend::can_disable_opaque_blend(BufferHandle vb) const {
-    if (!current_blend_.enabled) return false;
-    if (current_blend_.src_factor == 2u && current_blend_.dst_factor == 1u && current_blend_.op <= 1u) {
-        return true;
-    }
-    if (!(current_blend_.src_factor == 5u && current_blend_.dst_factor == 6u && current_blend_.op <= 1u)) {
-        return false;
-    }
-    if (!current_depth_.write_enabled) return false;
-    const uint32_t vs_id = active_shader_pair_ >> 16;
-    const uint32_t ps_id = active_shader_pair_ & 0xffffu;
-    if (vs_id < 100u || ps_id >= 100u) return false;
-    const int s0_aop = static_cast<int>(ps_consts_[17u * 4u + 1u] + 0.5f);
-    const int s0_apk = static_cast<int>(ps_consts_[17u * 4u + 3u] + 0.5f);
-    const bool tex_only_alpha = (s0_aop == 2 && (s0_apk & 15) == 2) || (s0_aop == 3 && ((s0_apk >> 4) & 15) == 2);
-    const bool std_alpha = (s0_aop == 4 && is_std_mod_pair(s0_apk)) || tex_only_alpha;
-    if (!std_alpha) return false;
-
-    const uint32_t th0 = bound_tex_[0];
-    const bool tex0_opaque = (th0 == 0) ||
-        (th0 < textures_.size() && textures_[th0].alive &&
-         (textures_[th0].opaque_alpha || textures_[th0].all_pixels_opaque));
-    if (!tex0_opaque) return false;
-    const int s1_cop = static_cast<int>(ps_consts_[19u * 4u + 2u] + 0.5f);
-    const int s1_aop = static_cast<int>(ps_consts_[18u * 4u + 3u] + 0.5f);
-    if (s1_cop > 1 && s1_aop > 1) {
-        const uint32_t th1 = bound_tex_[1];
-        if (!(th1 == 0 || (th1 < textures_.size() && textures_[th1].alive &&
-                           (textures_[th1].opaque_alpha || textures_[th1].all_pixels_opaque)))) {
-            return false;
-        }
-    }
-    if (tex_only_alpha) return true; // Alpha solely from opaque texture
-
-    const uint32_t sid = vs_id - 100u;
-    if (sid == 9u || sid == 20u || sid == 21u) return true; // oD0.w = v0.w = 1.0 unconditionally
-    if (vb == 0 || vb >= buffers_.size() || !buffers_[vb].all_v2_alpha_one) return false;
-
-    switch (sid) {
-        case 8u: case 12u: case 16u: case 24u: case 27u: case 28u: case 44u:
-            return true;
-        case 7u: case 11u: case 14u: case 22u: case 23u: case 25u: case 30u:
-        case 31u: case 33u: case 41u: case 46u: case 47u: case 50u: case 52u:
-        case 56u: case 58u: case 60u: case 61u: case 64u: case 67u:
-            return vs_consts_[95u * 4u + 3u] >= 0.996f;
-        case 17u: case 19u: case 34u: case 35u: case 66u:
-            return vs_consts_[6u * 4u + 3u] >= 0.996f;
-        case 26u: case 32u:
-            return vs_consts_[83u * 4u + 3u] >= 0.996f;
-        case 45u: case 65u:
-            return vs_consts_[95u * 4u + 1u] >= 0.996f;
-        case 10u:
-            return vs_consts_[7u * 4u + 3u] >= 0.996f;
-        case 54u:
-            return vs_consts_[93u * 4u + 3u] >= 0.996f;
-        default:
-            return false;
-    }
+    return classify_deko3d_disable_opaque_blend(build_draw_alpha_state(vb));
 }
 
 void Deko3dBackend::bind_shaders(ShaderHandle pair) {
@@ -1902,9 +1826,9 @@ void Deko3dBackend::bind_shaders(ShaderHandle pair) {
     sync_bound_shaders();
 }
 
-void Deko3dBackend::sync_bound_shaders() {
+void Deko3dBackend::sync_bound_shaders(BufferHandle vb) {
     if (!initialized_ || !in_frame_ || !default_shaders_loaded_) return;
-    const bool alpha_test_on = !is_opaque_draw();
+    const bool alpha_test_on = !is_opaque_draw(vb);
     const int s0_cop = static_cast<int>(ps_consts_[17u * 4u + 0u] + 0.5f);
     const int s0_aop = static_cast<int>(ps_consts_[17u * 4u + 1u] + 0.5f);
     const int s0_cpk = static_cast<int>(ps_consts_[17u * 4u + 2u] + 0.5f);
@@ -2078,7 +2002,31 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
         ib == 0 || ib >= buffers_.size() || !buffers_[ib].alive) return;
     ensure_in_frame();
     flush_render_target();
-    sync_bound_shaders();
+    {
+        DkBuf& vbuf = buffers_[vb];
+        if (!vbuf.dynamic && layout == VertexLayout::Mesh7Vec4 && stride >= 48u &&
+            (!vbuf.v2_alpha_scanned || vbuf.v2_alpha_stride != stride)) {
+            const uint8_t* bytes = !vbuf.shadow.empty()
+                ? vbuf.shadow.data()
+                : (vbuf.active_in_ring
+                       ? (static_cast<const uint8_t*>(dynamic_ring_memblocks_[vbuf.active_ring_slot].getCpuAddr()) + vbuf.active_offset)
+                       : (static_cast<const uint8_t*>(data_memblock_.getCpuAddr()) + vbuf.offset));
+            const size_t nbytes = vbuf.size;
+            bool all_one = (nbytes >= stride);
+            for (size_t pos = 44u; pos + 4u <= nbytes; pos += stride) {
+                float a = 0.0f;
+                std::memcpy(&a, bytes + pos, 4u);
+                if (!(a >= 0.996f)) {
+                    all_one = false;
+                    break;
+                }
+            }
+            vbuf.all_v2_alpha_one = all_one;
+            vbuf.v2_alpha_stride = stride;
+            vbuf.v2_alpha_scanned = true;
+        }
+    }
+    sync_bound_shaders(vb);
     ++stat_draws_;
     const uint32_t draw_tris = (topo == PrimitiveTopology::TriangleList)
                                    ? (index_count / 3u)
@@ -2087,30 +2035,6 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
                                           : 0u);
     stat_tris_ += draw_tris;
     {
-        {
-            DkBuf& vbuf = buffers_[vb];
-            if (!vbuf.dynamic && layout == VertexLayout::Mesh7Vec4 && stride >= 48u &&
-                (!vbuf.v2_alpha_scanned || vbuf.v2_alpha_stride != stride)) {
-                const uint8_t* bytes = !vbuf.shadow.empty()
-                    ? vbuf.shadow.data()
-                    : (vbuf.active_in_ring
-                           ? (static_cast<const uint8_t*>(dynamic_ring_memblocks_[vbuf.active_ring_slot].getCpuAddr()) + vbuf.active_offset)
-                           : (static_cast<const uint8_t*>(data_memblock_.getCpuAddr()) + vbuf.offset));
-                const size_t nbytes = vbuf.size;
-                bool all_one = (nbytes >= stride);
-                for (size_t pos = 44u; pos + 4u <= nbytes; pos += stride) {
-                    float a = 0.0f;
-                    std::memcpy(&a, bytes + pos, 4u);
-                    if (!(a >= 0.996f)) {
-                        all_one = false;
-                        break;
-                    }
-                }
-                vbuf.all_v2_alpha_one = all_one;
-                vbuf.v2_alpha_stride = stride;
-                vbuf.v2_alpha_scanned = true;
-            }
-        }
         const bool skip_blend = can_disable_opaque_blend(vb);
         const bool eff_blend = current_blend_.enabled && !skip_blend;
         if (cmd_blend_enabled_ != eff_blend) {
@@ -2148,7 +2072,7 @@ void Deko3dBackend::draw_indexed(PrimitiveTopology topo, BufferHandle vb, uint32
                 pm.vph = pm.rh;
             }
         }
-        if (is_opaque_draw() && ((active_shader_pair_ & 0xffffu) < 100u)) {
+        if (is_opaque_draw(vb) && ((active_shader_pair_ & 0xffffu) < 100u)) {
             ++stat_opaque_draws_;
         }
 #endif

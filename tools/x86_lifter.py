@@ -1780,6 +1780,8 @@ def lift_function_body(fn_va: int, ordered_indices, fn_insns, all_insns, local_v
                 "int32_t(mem_r32(mem, uint32_t(ctx->ebp - 0x39ec))), mem_r32(mem, uint32_t(ctx->ebx + 0x8)));"
             )
             out_lines.append("    goto L_004a5359;")
+        elif fn_va in (0x0052807d, 0x00528130) and va_i == 0x0052c201:
+            out_lines.append("    normalize_30hz_subgate_0052c201(mem);")
         if fn_va == 0x00531bc4 and ilines_i and "push32(ctx, mem, 0x00534ec7u); call_recomp(&sub_00418520" in ilines_i[0]:
             out_lines.append("    { PortableTvCameraGuard portable_tv_cam_guard(mem);")
         if fn_va == 0x00465b10 and ilines_i and "call_recomp(&sub_005620c0" in ilines_i[0]:
@@ -1906,7 +1908,7 @@ def main():
         "instructions_total": total_insns,
         "coverage_pct": round(100.0 * total_lifted / max(1, total_insns), 2),
     }
-    (args.out_dir / "recomp_stats.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    (args.out_dir / "recomp_stats.json").write_text(json.dumps(stats), encoding="utf-8")
     print(json.dumps(stats))
 
 

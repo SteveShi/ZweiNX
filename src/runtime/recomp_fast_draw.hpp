@@ -827,4 +827,12 @@ struct PortableTvCameraGuard {
     }
 };
 
+// L_005282c8 runs strictly at 30 Hz for <=60 FPS; zero [0x36260e0] after 0x0052c1db
+// so 60 Hz counter toggling cannot phase-lock [0x36260e0]==1 on every 30 Hz logic tick.
+inline void normalize_30hz_subgate_0052c201(uint8_t* __restrict mem) noexcept {
+    if (mem_r32(mem, 0x005da694u) <= 60u) {
+        mem_w32(mem, 0x036260e0u, 0u);
+    }
+}
+
 } // namespace zweinx::runtime

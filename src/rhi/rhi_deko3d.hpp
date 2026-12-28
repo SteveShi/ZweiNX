@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rhi/rhi.hpp"
+#include "rhi/rhi_deko3d_policy.hpp"
 
 #include <deko3d.hpp>
 #include <array>
@@ -155,9 +156,10 @@ private:
     void active_tex_dims(const DkTex& t, uint32_t& pw, uint32_t& ph) const;
     const dk::Image& active_color_image(const DkTex& t) const;
     const dk::Image& active_depth_image(const DkTex& t) const;
-    bool is_opaque_draw() const;
+    Deko3dDrawAlphaState build_draw_alpha_state(BufferHandle vb) const;
+    bool is_opaque_draw(BufferHandle vb = 0) const;
     bool can_disable_opaque_blend(BufferHandle vb) const;
-    void sync_bound_shaders();
+    void sync_bound_shaders(BufferHandle vb = 0);
     void mark_all_consts_dirty();
 
     bool initialized_ = false;

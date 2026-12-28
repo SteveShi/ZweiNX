@@ -1,6 +1,7 @@
 #include "hle/d3d9_hle.hpp"
 #include "hle/win32_hle.hpp"
 #include "packs/packs.hpp"
+#include "rhi/rhi_deko3d_policy.hpp"
 #include "runtime/dsound_mixer.hpp"
 #include "runtime/guest_arena.hpp"
 #include "runtime/guest_cpu.hpp"
@@ -367,6 +368,178 @@ void test_guest_arena_capacity_and_d3d9_oom_safety() {
     std::cout << "[PASS] GuestArena >=512 MiB capacity + D3D9Hle OOM error propagation verified\n";
 }
 
+void test_30hz_subgate_60fps_phase_lock() {
+    auto require = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "[FAIL] " << msg << "\n";
+            std::abort();
+        }
+    };
+
+    zweinx::runtime::GuestArena arena;
+    uint8_t* mem = arena.ptr(zweinx::runtime::GuestArena::kArenaBase);
+
+    auto step_0052c1db = [mem]() {
+        const int32_t dec = static_cast<int32_t>(zweinx::runtime::mem_r32(mem, 0x036260e0u)) - 1;
+        if (dec < 0) {
+            const int32_t fps = static_cast<int32_t>(zweinx::runtime::mem_r32(mem, 0x005da694u));
+            zweinx::runtime::mem_w32(mem, 0x036260e0u, static_cast<uint32_t>((fps / 30) - 1));
+        } else {
+            zweinx::runtime::mem_w32(mem, 0x036260e0u, static_cast<uint32_t>(dec));
+        }
+        zweinx::runtime::normalize_30hz_subgate_0052c201(mem);
+    };
+
+    // 60 FPS with a spin frame at L_0052c188 before gameplay (the exact parity flip that deadlocked 0x36260e0)
+    zweinx::runtime::mem_w32(mem, 0x005da694u, 60u);
+    zweinx::runtime::mem_w32(mem, 0x036260e0u, 0u);
+    step_0052c1db(); // spin frame
+
+    int32_t boss_fade_0d4 = 1;
+    int water_ticks = 0;
+    for (int f = 0; f < 60; ++f) {
+        const bool run_30hz = ((f & 1) == 0);
+        if (run_30hz) {
+            if (!(static_cast<int32_t>(zweinx::runtime::mem_r32(mem, 0x036260e0u)) > 0)) {
+                if (boss_fade_0d4 < 15) ++boss_fade_0d4;
+                ++water_ticks;
+            }
+        }
+        step_0052c1db();
+    }
+    require(boss_fade_0d4 == 15, "60 FPS boss warning fade [0x36260d4] must ramp to 15 without phase-lock");
+    require(water_ticks == 30, "60 FPS water/caustic timer [0x2d8b490] must tick 30 times in 60 frames");
+
+    // Movie end fade-out: [0x36260d4] must drain cleanly back to 0.
+    for (int f = 0; f < 40; ++f) {
+        if ((f & 1) == 0 && !(static_cast<int32_t>(zweinx::runtime::mem_r32(mem, 0x036260e0u)) > 0)) {
+            if (boss_fade_0d4 > 0) --boss_fade_0d4;
+        }
+        step_0052c1db();
+    }
+    require(boss_fade_0d4 == 0, "60 FPS boss warning [0x36260d4] must fade out completely to 0");
+
+    // Positive boundary case: >60 FPS preserves reloaded sub-gate counter.
+    zweinx::runtime::mem_w32(mem, 0x005da694u, 120u);
+    zweinx::runtime::mem_w32(mem, 0x036260e0u, 0u);
+    step_0052c1db();
+    require(zweinx::runtime::mem_r32(mem, 0x036260e0u) == 3u, "120 FPS subgate counter must remain untouched");
+
+    std::cout << "[PASS] 30 Hz sub-gate 0x36260e0 60 FPS phase-lock regression verified\n";
+}
+
+void test_deko3d_sampler_and_opaque_draw_policy() {
+    auto require = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::cerr << "[FAIL] " << msg << "\n";
+            std::abort();
+        }
+    };
+
+    // 1. Sampler policy: trilinear + 0.0 LOD bias + 4x anisotropy for mipmapped textures; 1x + no mip for UI/no_mip.
+    const auto sp_mip = zweinx::rhi::compute_deko3d_sampler_policy(false, false);
+    require(sp_mip.linear_mip && sp_mip.lod_bias == 0.0f && sp_mip.max_anisotropy == 4.0f,
+            "mipmapped Deko3D sampler must use trilinear filtering, 0.0 LOD bias, and 4x anisotropy");
+    const auto sp_nomip = zweinx::rhi::compute_deko3d_sampler_policy(false, true);
+    require(!sp_nomip.linear_mip && sp_nomip.lod_bias == 0.0f && sp_nomip.max_anisotropy == 1.0f,
+            "no-mip Deko3D sampler must disable mip filtering and use 1x anisotropy");
+
+    // 2. Planar-clip / height-fade shaders (including vert_43) must keep alpha-test active.
+    require(zweinx::rhi::is_planar_clip_vs(43u), "vert_43 height-fade shader must be flagged as planar-clip");
+    require(zweinx::rhi::is_planar_clip_vs(72u), "vert_72 water-clip shader must be flagged as planar-clip");
+    require(!zweinx::rhi::is_planar_clip_vs(31u), "vert_31 standard mesh shader must not be flagged as planar-clip");
+
+    float vs_consts[97u * 4u]{};
+    auto set_vc_w = [&](uint32_t reg, float w) { vs_consts[reg * 4u + 3u] = w; };
+    set_vc_w(95u, 1.0f);
+    set_vc_w(94u, 1.0f);
+    set_vc_w(84u, 1.0f);
+
+    // 3. Altena Town waterfall (10100 #005/#118): vs=172 (sid=72), af=5/0.0, !depth_write, additive blend (5,2,1).
+    zweinx::rhi::Deko3dDrawAlphaState waterfall{};
+    waterfall.vs_id = 172u;
+    waterfall.afunc = 5;
+    waterfall.aref = 0.0f;
+    waterfall.s0_aop = 4;
+    waterfall.s0_apk = 0x02; // TEX * DIFFUSE
+    waterfall.s1_cop = 1;
+    waterfall.depth_write = false;
+    waterfall.blend_enabled = true;
+    waterfall.blend_src = 5u;
+    waterfall.blend_dst = 2u;
+    waterfall.blend_op = 1u;
+    waterfall.tex0_opaque = true;
+    waterfall.v2_alpha_one = true;
+    waterfall.vs_consts = vs_consts;
+    require(!zweinx::rhi::classify_deko3d_opaque_draw(waterfall),
+            "Altena Town waterfall vs=172 planar-clip draw must NOT disable alpha-test");
+
+    // 4. Shadow overlay (10100): af=5/0.06 with !depth_write must NOT disable alpha-test; aref<=0.004 on non-planar VS may.
+    zweinx::rhi::Deko3dDrawAlphaState shadow = waterfall;
+    shadow.vs_id = 112u;
+    shadow.aref = 0.06f;
+    shadow.blend_dst = 6u;
+    shadow.tex0_opaque = false;
+    require(!zweinx::rhi::classify_deko3d_opaque_draw(shadow),
+            "shadow overlay with aref=0.06 must keep alpha-test enabled to prevent low-alpha bleed");
+    shadow.aref = 0.0f;
+    require(zweinx::rhi::classify_deko3d_opaque_draw(shadow),
+            "non-planar SRCALPHA blend with !depth_write and aref=0.0 may safely skip alpha-test");
+
+    // 5. Moonbria Castle reflection/bloom (15010 rt=20): vs=131, tex0_opaque=true, c95.w=0.10 must keep alpha-test & blend.
+    zweinx::rhi::Deko3dDrawAlphaState castle{};
+    castle.vs_id = 131u;
+    castle.ps_id = 0u;
+    castle.afunc = 5;
+    castle.aref = 0.0f;
+    castle.s0_aop = 4;
+    castle.s0_apk = 0x02;
+    castle.s1_cop = 1;
+    castle.depth_write = true;
+    castle.blend_enabled = true;
+    castle.blend_src = 5u;
+    castle.blend_dst = 6u;
+    castle.blend_op = 1u;
+    castle.tex0_opaque = true;
+    castle.v2_alpha_one = true;
+    castle.vs_consts = vs_consts;
+
+    set_vc_w(95u, 0.10f);
+    require(!zweinx::rhi::classify_deko3d_opaque_draw(castle),
+            "Moonbria Castle vs=131 with c95.w=0.10 must NOT be classified opaque");
+    require(!zweinx::rhi::classify_deko3d_disable_opaque_blend(castle),
+            "Moonbria Castle vs=131 with c95.w=0.10 must NOT disable alpha blend");
+
+    // Positive case: c95.w=1.0 and v2_alpha_one=true -> opaque & blend-skippable.
+    set_vc_w(95u, 1.0f);
+    require(zweinx::rhi::classify_deko3d_opaque_draw(castle),
+            "opaque vs=131 mesh with tex0_opaque, v2_alpha_one=true, c95.w=1.0 should allow early-Z");
+    require(zweinx::rhi::classify_deko3d_disable_opaque_blend(castle),
+            "opaque vs=131 mesh with tex0_opaque, v2_alpha_one=true, c95.w=1.0 should allow blend skip");
+
+    // Vertex-alpha faded mesh (v2_alpha_one=false) must keep alpha-test & blend.
+    castle.v2_alpha_one = false;
+    require(!zweinx::rhi::classify_deko3d_opaque_draw(castle),
+            "vertex-alpha faded vs=131 mesh (v2_alpha_one=false) must NOT be classified opaque");
+    require(!zweinx::rhi::classify_deko3d_disable_opaque_blend(castle),
+            "vertex-alpha faded vs=131 mesh (v2_alpha_one=false) must NOT disable blend");
+
+    // vert_40 (u_c[84].w) and vert_29 (u_c[94].w * u_c[95].w) constant-alpha checks.
+    castle.vs_id = 140u;
+    set_vc_w(84u, 0.5f);
+    require(!zweinx::rhi::classify_deko3d_opaque_draw(castle), "vert_40 with c84.w=0.5 must NOT be opaque");
+    set_vc_w(84u, 1.0f);
+    require(zweinx::rhi::classify_deko3d_opaque_draw(castle), "vert_40 with c84.w=1.0 should be opaque");
+
+    castle.vs_id = 129u;
+    set_vc_w(94u, 0.25f);
+    require(!zweinx::rhi::classify_deko3d_opaque_draw(castle), "vert_29 with c94.w=0.25 must NOT be opaque");
+    set_vc_w(94u, 1.0f);
+    require(zweinx::rhi::classify_deko3d_opaque_draw(castle), "vert_29 with c94.w=1.0, c95.w=1.0 should be opaque");
+
+    std::cout << "[PASS] Deko3D sampler + opaque-draw / planar-clip / VS-alpha policy verified\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -374,6 +547,8 @@ int main(int argc, char** argv) {
     test_fast_sub_0040f790_entity_filter();
     test_portable_tv_camera_guard();
     test_guest_arena_capacity_and_d3d9_oom_safety();
+    test_30hz_subgate_60fps_phase_lock();
+    test_deko3d_sampler_and_opaque_draw_policy();
 
     if (argc < 2) {
         std::cerr << "Usage: " << argv[0] << " <path-to-Zwei-The-Ilvard-Insurrection>\n";
