@@ -22,12 +22,14 @@ GIT_COMMIT="$(git -C "${ROOT_DIR}" rev-parse --short HEAD 2>/dev/null || echo un
 GIT_DIRTY="$(git -C "${ROOT_DIR}" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
 IMAGE="docker.io/devkitpro/devkita64:latest"
 
+ICON_PATH="${ZWEINX_ICON_PATH:-${ROOT_DIR}/assets/icon.jpg}"
+
 for req in \
   "${ROOT_DIR}/build-nx/exefs/main" \
   "${ROOT_DIR}/build-nx/exefs/main.npdm" \
   "${ROOT_DIR}/build-nx/shaders/default_ui_vsh.dksh" \
   "${ROOT_DIR}/build-nx/shaders/default_ui_fsh.dksh" \
-  "${ROOT_DIR}/assets/icon.jpg" \
+  "${ICON_PATH}" \
   "${GAME_DIR}/ZWEI2PDX9.exe" \
   "${GAME_DIR}/data" \
   "${GAME_DIR}/bgm" \
@@ -36,6 +38,9 @@ for req in \
   "${KEYS_PATH}"; do
   if [ ! -e "${req}" ]; then
     echo "Missing required input: ${req}" >&2
+    if [ "${req}" = "${ICON_PATH}" ]; then
+      echo "Provide a 256x256 baseline JPEG icon at assets/icon.jpg (or set ZWEINX_ICON_PATH)." >&2
+    fi
     exit 1
   fi
 done
@@ -91,10 +96,10 @@ fi
 cp "${ROOT_DIR}/build-nx/exefs/main" "${WORK_TMP}/exefs/main"
 cp "${ROOT_DIR}/build-nx/exefs/main.npdm" "${WORK_TMP}/exefs/main.npdm"
 cp "${GAME_DIR}/ZWEI2PDX9.exe" "${WORK_TMP}/romfs_base/ZWEI2PDX9.exe"
-cp "${ROOT_DIR}/assets/icon.jpg" "${WORK_TMP}/control/icon_AmericanEnglish.dat"
-cp "${ROOT_DIR}/assets/icon.jpg" "${WORK_TMP}/control/icon_SimplifiedChinese.dat"
-cp "${ROOT_DIR}/assets/icon.jpg" "${WORK_TMP}/control/icon_TraditionalChinese.dat"
-cp "${ROOT_DIR}/assets/icon.jpg" "${WORK_TMP}/control/icon_Japanese.dat"
+cp "${ICON_PATH}" "${WORK_TMP}/control/icon_AmericanEnglish.dat"
+cp "${ICON_PATH}" "${WORK_TMP}/control/icon_SimplifiedChinese.dat"
+cp "${ICON_PATH}" "${WORK_TMP}/control/icon_TraditionalChinese.dat"
+cp "${ICON_PATH}" "${WORK_TMP}/control/icon_Japanese.dat"
 
 container run --rm \
   -m 4G -c 4 \

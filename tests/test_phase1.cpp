@@ -953,15 +953,15 @@ int main(int argc, char** argv) {
     assert(mv_w == 320 && mv_h == 240);
     std::cout << "[PASS] Real MV header verified (cation01.mmv: " << mv_w << "x" << mv_h << ")\n";
 
-    // Build a real 2-frame MMV3 container from assets/icon.jpg and decode via Mmv3Decoder
-    std::FILE* jpg_fp = std::fopen("assets/icon.jpg", "rb");
-    assert(jpg_fp != nullptr);
-    std::fseek(jpg_fp, 0, SEEK_END);
-    const long jpg_sz = std::ftell(jpg_fp);
-    std::fseek(jpg_fp, 0, SEEK_SET);
-    std::vector<uint8_t> jpg_data(static_cast<size_t>(jpg_sz));
-    assert(std::fread(jpg_data.data(), 1, jpg_data.size(), jpg_fp) == jpg_data.size());
-    std::fclose(jpg_fp);
+    // Build a real 2-frame MMV3 container from the embedded JPEG payload of chr\obx0300.iti and decode via Mmv3Decoder
+    std::vector<uint8_t> iti_raw;
+    assert(vfs.read_file("chr\\obx0300.iti", iti_raw) && iti_raw.size() > 16u);
+    size_t soi = 12u;
+    while (soi + 1u < iti_raw.size() && !(iti_raw[soi] == 0xffu && iti_raw[soi + 1u] == 0xd8u)) {
+        ++soi;
+    }
+    assert(soi + 1u < iti_raw.size());
+    std::vector<uint8_t> jpg_data(iti_raw.begin() + static_cast<std::ptrdiff_t>(soi), iti_raw.end());
 
     const std::string mmv3_tmp = "/tmp/zweinx_mmv3_test.mmv";
     std::FILE* out_fp = std::fopen(mmv3_tmp.c_str(), "wb");

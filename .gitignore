@@ -3,6 +3,7 @@ build-nx/
 dist/
 extracted/
 game_data/
+assets/icon.jpg
 *.nro
 *.nsp
 *.nso

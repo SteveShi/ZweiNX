@@ -81,8 +81,12 @@ PYSH
     fi
 
     cp -f /work/build-nx/shaders/*.dksh /work/build-nx/nro_romfs/shaders/
+    NRO_ICON_ARGS=()
+    if [ -f /work/assets/icon.jpg ]; then
+      NRO_ICON_ARGS=(--icon=/work/assets/icon.jpg)
+    fi
     elf2nro /work/build-nx/ZweiNX.elf /work/build-nx/ZweiNX.nro \
-      --icon=/work/assets/icon.jpg \
+      "${NRO_ICON_ARGS[@]}" \
       --nacp=/work/build-nx/control.nacp \
       --romfsdir=/work/build-nx/nro_romfs
     elf2nso /work/build-nx/ZweiNX.elf /work/build-nx/exefs/main
