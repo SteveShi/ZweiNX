@@ -865,29 +865,7 @@ void test_zast_astc_container_and_threaded_rhi_and_fast_scene() {
     zweinx::runtime::fast_sub_00474ae0(&ctx, mem);
     require(ctx.eax == 0u, "fast_sub_00474ae0 must cull outside-frustum sphere");
 
-    // 4. Manual camera rotation gate (0x0053031f): unlocked in active gameplay, blocked in menus/events/dialogue/gadgets/transitions.
-    zweinx::runtime::mem_w32(mem, 0x036262a8u, 0u);
-    zweinx::runtime::mem_w8(mem, 0x036263a0u, 0u);
-    zweinx::runtime::mem_w32(mem, 0x036261bcu, 0u);
-    zweinx::runtime::mem_w32(mem, 0x036261c4u, 0u);
-    zweinx::runtime::mem_w32(mem, 0x03626370u, 0u);
-    zweinx::runtime::mem_w32(mem, 0x0362635cu, 0u);
-    require(zweinx::runtime::allow_manual_camera_0053031f(mem),
-            "manual camera rotation must be allowed during normal gameplay even when dev flag 0x36262a8 == 0");
-    zweinx::runtime::mem_w8(mem, 0x036263a0u, 1u);
-    require(!zweinx::runtime::allow_manual_camera_0053031f(mem),
-            "manual camera rotation must be blocked while menu is open (0x36263a0 != 0)");
-    zweinx::runtime::mem_w8(mem, 0x036263a0u, 0u);
-    zweinx::runtime::mem_w32(mem, 0x036261c4u, 1u);
-    require(!zweinx::runtime::allow_manual_camera_0053031f(mem),
-            "manual camera rotation must be blocked during dialogue (0x36261c4 != 0)");
-    zweinx::runtime::mem_w32(mem, 0x036261c4u, 0u);
-    zweinx::runtime::mem_w32(mem, 0x0362635cu, 15u);
-    require(!zweinx::runtime::allow_manual_camera_0053031f(mem),
-            "manual camera rotation must be blocked during camera zone transition (0x362635c != 0)");
-    zweinx::runtime::mem_w32(mem, 0x0362635cu, 0u);
-
-    std::cout << "[PASS] ZAST ASTC container + ThreadedRhiBackend FIFO + fast_scene + manual camera gate verified\n";
+    std::cout << "[PASS] ZAST ASTC container + ThreadedRhiBackend FIFO + fast_scene verified\n";
 }
 
 } // namespace
@@ -1343,37 +1321,8 @@ int main(int argc, char** argv) {
         std::cout << "[PASS] Branchless OOB memory + fastmath NEON/inline helpers\n";
     }
 
-    // 14. Single-press StickR recenter latch, active player yaw (Ragna/Alwen), and GPU effect/post-process policies.
+    // 14. GPU effect/post-process policies.
     {
-        zweinx::runtime::SwitchCameraStickLatch latch{};
-        // Single 1-frame tap must latch recenter for 24 frames despite brief post-release thumb wobble.
-        assert(latch.update(true, true, 0.35f) == ((1u << 8) | (1u << 9)));
-        for (uint32_t f = 0; f < 8u; ++f) {
-            assert(latch.update(false, false, 0.40f) == ((1u << 8) | (1u << 9)));
-        }
-        for (uint32_t f = 0; f < 16u; ++f) {
-            assert(latch.update(false, false, 0.0f) == ((1u << 8) | (1u << 9)));
-        }
-        assert(latch.update(false, false, 0.0f) == 0u);
-        // Deliberate right-stick push after release guard cancels recenter immediately.
-        assert(latch.update(true, false, 0.0f) == ((1u << 8) | (1u << 9)));
-        for (uint32_t f = 0; f < 8u; ++f) {
-            assert(latch.update(false, false, 0.0f) == ((1u << 8) | (1u << 9)));
-        }
-        assert(latch.update(false, false, 0.75f) == (1u << 9));
-        assert(latch.update(false, false, -0.40f) == (1u << 8));
-
-        zweinx::runtime::GuestArena cam_arena;
-        uint8_t* cam_mem = cam_arena.ptr(zweinx::runtime::GuestArena::kArenaBase);
-        zweinx::runtime::mem_wf32(cam_mem, 0x034a22a4u, 1.25f);
-        zweinx::runtime::mem_wf32(cam_mem, 0x034a22a4u + 0x2490u, -0.75f);
-        zweinx::runtime::mem_w32(cam_mem, 0x02d03674u, 0u);
-        assert(std::fabs(zweinx::runtime::active_player_camera_reset_yaw_005303dd(cam_mem) - (-1.25f)) < 1e-6f);
-        zweinx::runtime::mem_w32(cam_mem, 0x02d03674u, 1u);
-        assert(std::fabs(zweinx::runtime::active_player_camera_reset_yaw_005303dd(cam_mem) - 0.75f) < 1e-6f);
-        zweinx::runtime::mem_w32(cam_mem, 0x02d03674u, 99u);
-        assert(std::fabs(zweinx::runtime::active_player_camera_reset_yaw_005303dd(cam_mem) - (-1.25f)) < 1e-6f);
-
         // Transparent/blended effect sampler policy drops 4x aniso & trilinear while opaque 3D keeps both.
         const auto sp_world = zweinx::rhi::compute_deko3d_sampler_policy(false, false, false);
         assert(sp_world.linear_mip && !sp_world.nearest_mip && sp_world.max_anisotropy == 4.0f);
@@ -1418,7 +1367,7 @@ int main(int argc, char** argv) {
         rev_sub.blend_src = 5u;
         assert(!zweinx::rhi::classify_deko3d_opaque_draw(rev_sub));
 
-        std::cout << "[PASS] StickR latch + active player yaw + Deko3d effect/post-process policies\n";
+        std::cout << "[PASS] Deko3d effect/post-process policies\n";
     }
 
     return 0;

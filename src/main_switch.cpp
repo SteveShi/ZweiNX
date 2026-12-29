@@ -4,7 +4,6 @@
 #include "rhi/rhi_threaded.hpp"
 #include "runtime/guest_arena.hpp"
 #include "runtime/guest_cpu.hpp"
-#include "runtime/recomp_fast_draw.hpp"
 #include "runtime/recomp_profiler.hpp"
 #include "runtime/vfs.hpp"
 
@@ -162,9 +161,7 @@ void poll_switch_pad(PadState& pad, zweinx::hle::InputSnapshot& snap, zweinx::ru
     const u64 held = padGetButtons(&pad);
     const u64 down = padGetButtonsDown(&pad);
     const HidAnalogStickState ls = padGetStickPos(&pad, 0);
-    const HidAnalogStickState rs = padGetStickPos(&pad, 1);
     const StickOutput stick = apply_radial_deadzone(ls.x, ls.y);
-    const StickOutput rstick = apply_radial_deadzone(rs.x, rs.y, 0.20f);
 
     snap.stick_x = stick.x;
     snap.stick_y = -stick.y; // Invert Y to match WinMM/DirectInput top-negative axis.
@@ -195,12 +192,6 @@ void poll_switch_pad(PadState& pad, zweinx::hle::InputSnapshot& snap, zweinx::ru
     if (held & HidNpadButton_L) snap.buttons |= (1u << 4);    // PAD15=13 (A): Hold Quick Gear/Magic / Menu Prev Tab
     if (held & HidNpadButton_R) snap.buttons |= (1u << 5);    // PAD10=14 (S): Tap Food / Hold Quick Item / Menu Next Tab
     if (held & HidNpadButton_Plus) snap.buttons |= (1u << 7); // PAD06=16 (ESC): Main Menu / Pause
-
-    static zweinx::runtime::SwitchCameraStickLatch s_cam_latch{};
-    snap.buttons |= s_cam_latch.update(
-        (down & HidNpadButton_StickR) != 0,
-        (held & HidNpadButton_StickR) != 0,
-        rstick.x);
 
     if ((down & HidNpadButton_ZL) && arena != nullptr) {
         autofill_keyboard_gadgets(*arena);
